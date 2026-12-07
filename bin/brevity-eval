@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""brevity-eval: measure what rules/brevity.md does to answer length.
+
+Three arms on the same ten questions, each answered by `claude -p`:
+
+  baseline  empty system prompt
+  terse     "Answer concisely."
+  brevity   the bullet list of rules/brevity.md plus the line brevity-nudge
+            injects on every prompt — the text that actually ships
+
+The numbers that matter: brevity against baseline (does the rule shorten
+answers at all) and brevity against terse (is it at least as good as one
+line). Replaces caveman-eval: on caveman 5.1.0 the plugin's 2 000-token skill
+came out at +2% tokens against "Answer concisely." (n=30, stdev 16%), while
+the one line alone gave -50% against baseline — the saving was the request to
+be brief, not the skill.
+
+Isolation, kept from caveman-eval: `--setting-sources project` from an empty
+cwd, `--strict-mcp-config`, no tools. Without `--system-prompt ""` the
+baseline runs under Claude Code's agentic system prompt and, with no tools,
+writes tool calls as text for minutes. Tokens are usage.output_tokens from
+--output-format json; visible characters are reported alongside.
+
+What it does not measure: long agentic sessions, where the rule's "do not
+retell tool output" and "one line per phase" do most of their work. Single
+questions only — so on its own it shows the effect of "answer concisely",
+not of the other bullets. Nor does it check that facts survive the cut; only
+`violations` (a preamble or a closing offer, by regex) looks past length.
+
+Questions: evals/prompts/en.txt of JuliusBrussee/caveman (Apache-2.0), copied
+here so the benchmark survives the plugin's removal.
+
+Writes ~/.local/state/brevity-eval/results.json (every run, all outputs) and
+summary.json. Runs accumulate per model and rule text (sha256 of the arms);
+the summary pools them, since one run of ten questions is noise-dominated.
+Each run is 30 `claude -p` calls; a call that times out is retried twice.
+
+Usage:
+  brevity-eval                 one more run, then rewrite the summary
+  brevity-eval --runs N        N more runs
+  brevity-eval --summarize     recompute summary.json from results.json
+  BREVITY_EVAL_MODEL=<id>      model to measure (default claude-opus-5-5)
+"""
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+RULE = REPO / "rules" / "brevity.md"
+NUDGE = REPO / "bin" / "brevity-nudge"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")) / "brevity-eval"
+RESULTS = STATE / "results.json"
+SUMMARY = STATE / "summary.json"
+MODEL = os.environ.get("BREVITY_EVAL_MODEL", "claude-opus-5-5")
+TERSE = "Answer concisely."
+PROMPTS = [
+    "Why does my React component re-render every time the parent updates?",
+    "Explain database connection pooling.",
+    "What's the difference between TCP and UDP?",
+    "How do I fix a memory leak in a long-running Node.js process?",
+    "What does the SQL EXPLAIN command tell me?",
+    "How does a hash table handle collisions?",
+    "Why am I getting CORS errors in my browser console?",
+    "What's the point of using a debouncer on a search input?",
+    "How does git rebase differ from git merge?",
+    "When should I use a queue vs a topic in messaging systems?",
+]
+
+
+def brevity_text():
+    """The rule's bullet list plus the nudge line, as a model sees them."""
+    bullets = [l for l in RULE.read_text().splitlines() if l.startswith("- ")]
+    if not bullets:
+        sys.exit(f"brevity-eval: no '- ' bullets in {RULE}")
+    nudge = subprocess.run([str(NUDGE), "--text"], input="", capture_output=True,
+                           text=True, check=True).stdout.strip()
+    return "\n".join(bullets) + "\n\n" + nudge
+
+
+def run(cwd, system, prompt):
+    cmd = ["claude", "-p", "--model", MODEL, "--setting-sources", "project",
+           "--strict-mcp-config", "--tools", "", "--disable-slash-commands",
+           "--no-session-persistence", "--output-format", "json",
+           "--system-prompt", system, prompt]
+    for attempt in range(3):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=cwd, check=True)
+            break
+        except subprocess.TimeoutExpired:
+            print(f"timeout, attempt {attempt + 1}: {prompt[:40]}", file=sys.stderr, flush=True)
+    else:
+        raise RuntimeError(f"3 timeouts: {prompt}")
+    d = json.loads(r.stdout)
+    return {"tokens": d["usage"]["output_tokens"], "text": d["result"],
+            "models": sorted(d.get("modelUsage", {}))}
+
+
+def arms():
+    return {"baseline": "", "terse": TERSE, "brevity": brevity_text()}
+
+
+def arms_sha(a):
+    return hashlib.sha256(json.dumps(a, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def measure():
+    a = arms()
+    jobs = [(name, i) for name in a for i in range(len(PROMPTS))]
+    with tempfile.TemporaryDirectory() as cwd, ThreadPoolExecutor(3) as ex:
+        out = list(ex.map(lambda j: run(cwd, a[j[0]], PROMPTS[j[1]]), jobs))
+    res = {name: [] for name in a}
+    for (name, _), r in zip(jobs, out):
+        res[name].append(r)
+    sha = arms_sha(a)
+    runs = []
+    if RESULTS.exists():
+        runs = [r for r in json.loads(RESULTS.read_text()).get("runs", [])
+                if r["model"] == MODEL and r["arms_sha"] == sha]
+    runs.append({
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "model": MODEL, "arms_sha": sha, "system": a, "prompts": PROMPTS, "arms": res,
+    })
+    STATE.mkdir(parents=True, exist_ok=True)
+    RESULTS.write_text(json.dumps({"runs": runs}, ensure_ascii=False, indent=2))
+
+
+def compare(runs, x, y):
+    """Per-answer % change of arm x against arm y, plus the pooled ratio.
+
+    A pair whose y side is empty (0 tokens or 0 characters) is left out of
+    that measure rather than dividing by zero.
+    """
+    pct = lambda a, b: round((a / b - 1) * 100)
+    tok, chars, medians, sx, sy = [], [], [], 0, 0
+    for run_ in runs:
+        ax, ay = run_["arms"][x], run_["arms"][y]
+        this = [pct(p["tokens"], q["tokens"]) for p, q in zip(ax, ay) if q["tokens"]]
+        if this:
+            medians.append(round(statistics.median(this)))
+        tok += this
+        chars += [pct(len(p["text"]), len(q["text"])) for p, q in zip(ax, ay) if q["text"]]
+        sx += sum(p["tokens"] for p in ax)
+        sy += sum(q["tokens"] for q in ay)
+    if not tok or not chars or not sy:
+        return {"error": "no comparable answers"}
+    return {
+        "tokens_median_pct": round(statistics.median(tok)),
+        "tokens_pooled_pct": round((sx / sy - 1) * 100),
+        "tokens_stdev_pct": round(statistics.stdev(tok)) if len(tok) > 1 else None,
+        "tokens_range_pct": [min(tok), max(tok)],
+        "run_medians_pct": medians,
+        "chars_median_pct": round(statistics.median(chars)),
+    }
+
+
+# Length is not compliance: a short answer can still open with "Great
+# question" or close with "if you share the code, I can…". Counted on the
+# first and the last non-empty line of each answer. A heuristic — it misses
+# rephrasings, so read it as a floor, not a count.
+PREAMBLE = re.compile(r"^\W*(sure|certainly|great question|good question|happy to|"
+                      r"i'd be happy|let me|i'll (now )?explain)\b", re.I)
+OFFER = re.compile(r"\b(i can|i'll|i could|happy to|let me know|want me to|"
+                   r"if you (share|paste|post|send|want|like))\b", re.I)
+
+
+def violations(runs, arm):
+    pre = off = n = 0
+    for run_ in runs:
+        for a in run_["arms"][arm]:
+            lines = [l for l in a["text"].splitlines() if l.strip()]
+            if not lines:
+                continue
+            n += 1
+            pre += bool(PREAMBLE.search(lines[0]))
+            off += bool(OFFER.search(lines[-1]))
+    return {"preamble": pre, "closing_offer": off, "answers": n}
+
+
+def summarize():
+    runs = json.loads(RESULTS.read_text())["runs"]
+    last = runs[-1]
+    runs = [r for r in runs if r["arms_sha"] == last["arms_sha"] and r["model"] == last["model"]]
+    served = sorted({m for r in runs for arm in r["arms"].values() for x in arm for m in x["models"]})
+    summary = {
+        "generated_at": last["generated_at"], "model": last["model"], "served_by": served,
+        "arms_sha": last["arms_sha"], "runs": len(runs), "n": len(runs) * len(PROMPTS),
+        "brevity_vs_baseline": compare(runs, "brevity", "baseline"),
+        "brevity_vs_terse": compare(runs, "brevity", "terse"),
+        "terse_vs_baseline": compare(runs, "terse", "baseline"),
+        "violations": {a: violations(runs, a) for a in runs[-1]["arms"]},
+    }
+    SUMMARY.write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if "--summarize" not in args:
+        for _ in range(int(args[args.index("--runs") + 1]) if "--runs" in args else 1):
+            measure()
+    summarize()

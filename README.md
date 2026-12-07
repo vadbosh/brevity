@@ -1,0 +1,153 @@
+# brevity
+
+**A short rule that makes an AI coding assistant answer concisely, and a hook
+that keeps the rule in force for the whole session. Both are measured.**
+
+An assistant reads its rule files once, when a session starts. Over a long
+session such a rule fades, and the replies grow back: a preamble, a recap of
+what the tools printed, an offer to help further. brevity puts a seven-line
+rule in every assistant and repeats it in one line on every prompt.
+
+Claude Code · Codex · Opencode. Tested on Linux; macOS should work and is
+untested.
+
+[Русская версия](README.RU.md) · [Changelog](CHANGELOG.md)
+
+---
+
+## The rule
+
+[`rules/brevity.md`](rules/brevity.md), in short:
+
+- answer concisely, and answer first: no preamble, no closing recap, no closing
+  offer of more help;
+- do not retell command output, say what it means;
+- during a run of tool calls, write one line per phase, not one per call;
+- never cut a negation, a number, a path, a command, an error string or a
+  warning before an irreversible step;
+- what other rules require stays — output shown as proof, required sections;
+- a request for more detail or for progress updates outranks the rule.
+
+## What it does, measured
+
+Three variants on the same tasks: no instruction, the bare line
+`Answer concisely.`, and the rule with its reminder line. Model
+`claude-opus-5-5`.
+
+| | no instruction | `Answer concisely.` | brevity |
+|---|---|---|---|
+| reply length, 10 questions, no tools | baseline | −50% | −50% |
+| closing offers of more help, of 30 replies | 11 | 4 | 0 |
+| 5 tool tasks solved, of 10 | 10 | 10 | 10 |
+| proof in the report (`N passed`, the commit hash), of 6 | 3 | 3 | 6 |
+| progress text between tool calls, multi-step tasks | ~100 chars a line | ~70 | ~60 |
+
+On length alone the rule is level with the bare line: that line does most of
+the shortening. The rule adds three things the bare line does not do: no
+closing offers, the proof kept in the report, shorter progress lines. And it
+gives way when the reader asks for more.
+
+Not measured: whether a reply retells tool output. The metric cannot tell a
+retold line from an error line that the reply quotes as evidence. The rule
+asks to keep such quotes.
+
+The samples are small (10 to 30 replies per variant). Read the numbers as a
+direction, not as exact percentages.
+
+## Install
+
+```bash
+git clone https://github.com/vadbosh/brevity
+cd brevity
+./install.sh --dry-run    # what it would write
+./install.sh
+```
+
+Then restart the assistant: hooks, rules and plugins are read at start-up.
+**Codex runs a new hook only after you trust it:** open Codex and run `/hooks`.
+
+It installs into every assistant it finds (`~/.claude`, `~/.codex`,
+`~/.config/opencode`). `--ide claude` limits it to one, `--no-rule` skips the
+rule file. Re-running changes nothing; a file it would overwrite with different
+content is backed up to `~/.local/state/brevity/backups/` first.
+
+Needs python 3.8+ for the installer and `jq` for the hook. No packages.
+
+## How it is wired
+
+| | Claude Code | Codex | Opencode |
+|---|---|---|---|
+| the rule | `~/.claude/rules/brevity.md` | `~/.codex/memories/brevity.md` + `@` line in `AGENTS.md` | `instructions/brevity.md` + `opencode.json` |
+| the reminder on every prompt | `UserPromptSubmit` hook | `UserPromptSubmit` hook | plugin `brevity-nudge.ts`: the system prompt of every request |
+
+The reminder is one line printed by `~/.local/bin/brevity-nudge`:
+
+```bash
+brevity-nudge --text </dev/null
+```
+
+**Codex trusts a hook by its position** in `~/.codex/hooks.json`. The installer
+appends its entry, so no existing hook moves. Removing an entry shifts every
+later entry of the same event. Codex then skips those hooks without a message,
+until you trust them again with `/hooks`.
+
+## Check that it works
+
+```bash
+./release.sh check
+codex exec --skip-git-repo-check 'Answer only yes or no: did a hook add a reminder about brevity to this turn?'
+```
+
+It works when `release.sh` prints `everything agrees on <version>` and Codex
+answers `Yes`.
+
+## Measure it yourself
+
+Both benchmarks read the rule from this checkout and call `claude -p`, so they
+need Claude Code on `PATH`. Every call is billed to its account.
+
+```bash
+bin/brevity-eval --runs 3                    # 10 questions x 3 variants x 3 runs: 90 calls
+bin/brevity-eval-agentic --runs 2            # 5 tool tasks x 3 variants x 2 runs: 30 sessions
+bin/brevity-eval-agentic --narrate --runs 2  # the same, the tasks ask for progress updates
+```
+
+`brevity-eval-agentic` runs each task in a throwaway git repository in `/tmp`.
+**The model runs shell commands there without asking.** Results go to
+`~/.local/state/brevity-eval/`. A change to the rule or to the reminder line
+ships with a fresh measurement.
+
+## Files
+
+```
+rules/brevity.md                   the rule
+bin/brevity-nudge                  the reminder line, as hook JSON or --text
+plugins/opencode/brevity-nudge.ts  the reminder for Opencode
+bin/brevity-eval                   benchmark: questions, no tools
+bin/brevity-eval-agentic           benchmark: tool tasks in a throwaway repository
+lib/wire.py                        writes the hook and rule entries into each config
+install.sh  uninstall.sh  release.sh
+tests/test_install.sh              install, re-install, uninstall in a temporary HOME
+```
+
+## Tests
+
+```bash
+bash tests/test_install.sh
+```
+
+## Uninstall
+
+```bash
+./uninstall.sh --dry-run
+./uninstall.sh
+```
+
+Benchmark results in `~/.local/state/brevity-eval/` stay. In Codex, run
+`/hooks` afterwards: removing the entry shifts the hooks after it.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The ten benchmark questions in `bin/brevity-eval`
+come from the evals of [caveman](https://github.com/JuliusBrussee/caveman),
+Apache-2.0.

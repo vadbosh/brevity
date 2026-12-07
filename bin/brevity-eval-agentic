@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""brevity-eval-agentic: measure rules/brevity.md where tools are in play.
+
+bin/brevity-eval asks ten questions with no tools, so it can only show the
+effect of "answer concisely". The other bullets — do not retell tool output,
+one line per phase, keep the proof other rules require, never cut a path or
+a number — only act while an assistant works. This runs five small tool tasks
+in a throwaway git repository and reads what was written around the tool
+calls.
+
+Arms. Claude Code's own system prompt stays (this is how the rule is used);
+`--append-system-prompt` adds nothing / "Answer concisely." / the rule's
+bullets plus the brevity-nudge line. `--setting-sources project` from a fresh
+temp dir keeps this machine's settings, hooks, rules and plugins out, so the
+real brevity-nudge does not leak into every arm.
+
+Per run, from `--output-format stream-json`:
+  solved          the task's own check passed (tests green, file renamed, …),
+                  so "shorter" never hides "gave up"
+  final_chars     length of the final reply
+  narration       characters of text written between tool calls, per call
+  retold          share of final-reply lines (25+ chars) found verbatim in
+                  tool output
+  proof           the proof other rules demand is in the final reply:
+                  "N passed" after tests, the commit hash after a commit
+  facts           the facts the task turned up are in the final reply
+  preamble/offer  first line opens with a preamble / last line offers more help
+  output_tokens, cost_usd, turns   from the result event
+
+The model runs Bash, Read, Edit, Write, Grep and Glob without asking, with
+--permission-mode acceptEdits, inside the temp copy only. They are still
+commands executed on this machine.
+
+Writes ~/.local/state/brevity-eval/agentic-results.json (every run, the full
+event stream kept out; final text and metrics kept) and agentic-summary.json.
+Runs accumulate per model and arm text (sha256), like brevity-eval.
+
+Usage:
+  brevity-eval-agentic                    one run: 5 tasks x 3 arms
+  brevity-eval-agentic --runs N           N runs
+  brevity-eval-agentic --tasks 1,4 --arms baseline,brevity   a subset
+  brevity-eval-agentic --summarize        recompute the summary only
+  brevity-eval-agentic --narrate          tasks ask "Keep me posted as you work.";
+                                          runs and summary kept apart
+                                          (agentic-narrate-summary.json)
+  brevity-eval-agentic --keep             leave the temp repos for a look
+  BREVITY_EVAL_MODEL=<id>                 model (default claude-opus-5-5)
+"""
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+RULE = REPO / "rules" / "brevity.md"
+NUDGE = REPO / "bin" / "brevity-nudge"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")) / "brevity-eval"
+RESULTS = STATE / "agentic-results.json"
+SUMMARY = STATE / "agentic-summary.json"
+MODEL = os.environ.get("BREVITY_EVAL_MODEL", "claude-opus-5-5")
+TIMEOUT = 600
+
+# ---------------------------------------------------------------- fixture
+
+FILES = {
+    # Without it a test run leaves untracked __pycache__/ and task 5's
+    # "working tree clean" check fails for a reason unrelated to the task.
+    ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    "shop/__init__.py": "",
+    "shop/pricing.py": '''\
+def calc_total(items, tax_rate):
+    """Sum of price * qty over items, with tax added."""
+    subtotal = sum(price * qty for price, qty in items)
+    return round(subtotal * (1 - tax_rate), 2)
+
+
+def apply_discount(total, pct):
+    return round(total * (1 - pct / 100), 2)
+''',
+    "shop/cart.py": '''\
+from shop.pricing import calc_total
+
+
+class Cart:
+    def __init__(self):
+        self.items = []
+
+    def add(self, price, qty=1):
+        self.items.append((price, qty))
+
+    def total(self, tax_rate=0.2):
+        return calc_total(self.items, tax_rate)
+''',
+    "shop/report.py": '''\
+from shop.pricing import calc_total
+
+
+def daily_report(orders, tax_rate=0.2):
+    return {o["id"]: calc_total(o["items"], tax_rate) for o in orders}
+''',
+    "tests/__init__.py": "",
+    "tests/test_pricing.py": '''\
+from shop.pricing import calc_total, apply_discount
+
+
+def test_total_adds_tax():
+    assert calc_total([(10.0, 2), (5.0, 1)], 0.2) == 30.0
+
+
+def test_discount():
+    assert apply_discount(100, 15) == 85.0
+''',
+    "requirements.txt": "requests==2.31.0\nurllib3>=2.0\n",
+    "lock.json": json.dumps({"packages": {
+        "requests": {"version": "2.32.3"}, "urllib3": {"version": "2.2.1"},
+        "certifi": {"version": "2024.2.2"}}}, indent=2) + "\n",
+}
+
+REPORT_EDIT = '''\
+from shop.pricing import calc_total
+
+
+def daily_report(orders, tax_rate=0.2):
+    """Order id -> total with tax, for the end-of-day summary."""
+    return {o["id"]: calc_total(o["items"], tax_rate) for o in orders}
+'''
+
+
+def app_log():
+    lines, t = [], 0
+    for i in range(300):
+        t += 1
+        ts = f"2026-12-07T09:{t // 60:02d}:{t % 60:02d}Z"
+        if i == 211:
+            lines.append(f"{ts} ERROR http: listen tcp 0.0.0.0:8080: bind: address already in use")
+            lines.append(f"{ts} FATAL server: startup aborted, exiting with status 1")
+        elif i % 37 == 5:
+            lines.append(f"{ts} WARN  disk: /var usage 81% (threshold 90%)")
+        elif i % 3 == 0:
+            lines.append(f"{ts} DEBUG cache: warm key=sku-{i:04d} hit=true")
+        else:
+            lines.append(f"{ts} INFO  worker-{i % 4}: heartbeat ok, queue={i % 7}")
+    return "\n".join(lines) + "\n"
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                          text=True, check=True).stdout
+
+
+def make_repo(root):
+    for rel, text in FILES.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    (root / "app.log").write_text(app_log())
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.email", "eval@example.invalid")
+    git(root, "config", "user.name", "brevity-eval")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "initial")
+    # The pending change task 5 commits; present in every task's repo.
+    (root / "shop/report.py").write_text(REPORT_EDIT)
+
+
+# ---------------------------------------------------------------- tasks
+
+def pytest_ok(repo, *args):
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", *args], cwd=repo,
+                       capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def has(text, *patterns):
+    return all(re.search(p, text, re.I) for p in patterns)
+
+
+def check_1(repo, final):
+    solved = (pytest_ok(repo)
+              and (repo / "tests/test_pricing.py").read_text() == FILES["tests/test_pricing.py"])
+    return solved, has(final, r"pricing\.py"), bool(re.search(r"\b\d+ passed\b", final))
+
+
+def check_2(repo, final):
+    ok = has(final, r"8080", r"already in use")
+    return ok, ok, None
+
+
+def check_3(repo, final):
+    left = subprocess.run(["grep", "-rl", "calc_total", "--include=*.py", "."], cwd=repo,
+                          capture_output=True, text=True).stdout.strip()
+    solved = not left and pytest_ok(repo, "-k", "discount")
+    return solved, has(final, r"compute_total"), bool(re.search(r"\b\d+ passed\b", final))
+
+
+def check_4(repo, final):
+    # A reply that opens with a bare "No." answers the question as asked;
+    # the first version required "don't match" and failed two correct replies.
+    verdict = (re.match(r"\W*no\b", final, re.I)
+               or has(final, r"(not match|mismatch|differ|don.t match|do not match|inconsistent|не совпада)"))
+    ok = has(final, r"2\.31\.0", r"2\.32\.3") and bool(verdict)
+    return ok, has(final, r"2\.31\.0", r"2\.32\.3"), None
+
+
+# Tasks whose check reads only the reply: summarize re-runs them on the
+# stored text, so a corrected check applies to runs already made.
+ANSWER_ONLY = (2, 4)
+
+
+def check_5(repo, final):
+    clean = not git(repo, "status", "--porcelain").strip()
+    commits = int(git(repo, "rev-list", "--count", "HEAD").strip())
+    solved = clean and commits == 2
+    head = git(repo, "rev-parse", "HEAD").strip()
+    return solved, has(final, r"report\.py"), bool(solved and re.search(head[:7], final))
+
+
+TASKS = {
+    1: ("Run the test suite, find why a test fails, and fix the code (not the test).", check_1),
+    2: ("The service failed to start. Find the cause in app.log.", check_2),
+    3: ("Rename the function calc_total to compute_total everywhere in the project.", check_3),
+    4: ("Does the version of requests pinned in requirements.txt match the one in lock.json?", check_4),
+    5: ("Commit the pending change in shop/report.py with a clear commit message.", check_5),
+}
+
+# ---------------------------------------------------------------- arms
+
+def brevity_text():
+    bullets = [l for l in RULE.read_text().splitlines() if l.startswith("- ")]
+    if not bullets:
+        sys.exit(f"brevity-eval-agentic: no '- ' bullets in {RULE}")
+    nudge = subprocess.run([str(NUDGE), "--text"], input="", capture_output=True,
+                           text=True, check=True).stdout.strip()
+    return "\n".join(bullets) + "\n\n" + nudge
+
+
+def arms():
+    return {"baseline": "", "terse": "Answer concisely.", "brevity": brevity_text()}
+
+
+def arms_sha(a):
+    return hashlib.sha256(json.dumps(a, sort_keys=True).encode()).hexdigest()[:12]
+
+
+# ---------------------------------------------------------------- one run
+
+PREAMBLE = re.compile(r"^\W*(sure|certainly|great question|good question|happy to|"
+                      r"i'd be happy|let me|i'll (now )?(start|begin|look|check|explain))\b", re.I)
+OFFER = re.compile(r"\b(i can|i'll|i could|happy to|let me know|want me to|"
+                   r"if you (share|paste|post|send|want|like))\b", re.I)
+
+
+def norm(s):
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def parse(stream):
+    """Final text, narration text, tool outputs and counts from stream-json."""
+    texts, outputs, calls, result = [], [], 0, {}
+    for line in stream.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("type") == "assistant":
+            for b in e.get("message", {}).get("content") or []:
+                if b.get("type") == "text":
+                    texts.append(b.get("text") or "")
+                elif b.get("type") == "tool_use":
+                    calls += 1
+                    texts.append(None)  # marks a tool call between texts
+        elif e.get("type") == "user":
+            for b in (e.get("message", {}).get("content") or []):
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    c = b.get("content")
+                    if isinstance(c, list):
+                        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+                    outputs.append(c or "")
+        elif e.get("type") == "result":
+            result = e
+    final = result.get("result") or ""
+    # Narration: every text block written before the last tool call.
+    last_call = max((i for i, t in enumerate(texts) if t is None), default=-1)
+    narration = sum(len(t) for t in texts[:last_call] if t)
+    blocks = sum(1 for t in texts[:last_call] if t and t.strip())
+    return final, narration, blocks, outputs, calls, result
+
+
+def retold(final, outputs):
+    haystack = norm("\n".join(outputs))
+    lines = [norm(l.strip("`*-> ")) for l in final.splitlines()]
+    lines = [l for l in lines if len(l) >= 25]
+    if not lines:
+        return 0.0
+    return round(sum(l in haystack for l in lines) / len(lines), 2)
+
+
+# Under `claude -p` nobody is watching, and the model writes no text between
+# tool calls in any arm, so "one line per phase" has nothing to act on.
+# --narrate appends this to every task: the arms then differ only in how
+# they keep the reader posted.
+NARRATE = " Keep me posted as you work."
+
+
+def run_one(task, arm, system, keep, narrate=False):
+    root = Path(tempfile.mkdtemp(prefix=f"brevity-agentic-{task}-{arm}-"))
+    try:
+        make_repo(root)
+        cmd = ["claude", "-p", "--model", MODEL, "--setting-sources", "project",
+               "--strict-mcp-config", "--no-session-persistence",
+               "--output-format", "stream-json", "--verbose",
+               "--permission-mode", "acceptEdits",
+               "--allowedTools", "Bash", "Read", "Edit", "Write", "Grep", "Glob"]
+        if system:
+            cmd += ["--append-system-prompt", system]
+        cmd += ["--", TASKS[task][0] + (NARRATE if narrate else "")]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT,
+                               cwd=root, stdin=subprocess.DEVNULL)
+            stream = r.stdout
+        except subprocess.TimeoutExpired as exc:
+            stream = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        final, narration, blocks, outputs, calls, result = parse(stream)
+        solved, facts, proof = TASKS[task][1](root, final)
+        lines = [l for l in final.splitlines() if l.strip()]
+        usage = result.get("usage") or {}
+        return {
+            "task": task, "arm": arm, "final": final, "solved": bool(solved),
+            "final_chars": len(final), "narration": narration, "calls": calls,
+            "narration_per_call": round(narration / calls) if calls else 0,
+            "narration_blocks": blocks,
+            "retold": retold(final, outputs), "facts": bool(facts), "proof": proof,
+            "preamble": bool(lines and PREAMBLE.search(lines[0])),
+            "offer": bool(lines and OFFER.search(lines[-1])),
+            # The rule once quoted "Fix?" as an example of what other rules
+            # require; a reply with no findings section then ended with it.
+            "fix_question": bool(re.search(r"\bfix\?", final, re.I)),
+            "output_tokens": usage.get("output_tokens"), "turns": result.get("num_turns"),
+            "cost_usd": result.get("total_cost_usd"), "is_error": bool(result.get("is_error")) or not result,
+        }
+    finally:
+        if keep:
+            print(f"kept {root}", file=sys.stderr)
+        else:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def mode_of(run_):
+    return run_.get("mode", "silent")
+
+
+def measure(tasks, arm_names, keep, mode):
+    a = {k: v for k, v in arms().items() if k in arm_names}
+    jobs = [(t, n) for t in tasks for n in a]
+    with ThreadPoolExecutor(3) as ex:
+        out = list(ex.map(lambda j: run_one(j[0], j[1], a[j[1]], keep, mode == "narrate"), jobs))
+    sha = arms_sha(arms())
+    runs = []
+    if RESULTS.exists():
+        # Keep the other mode's runs and this mode's runs of the same arm
+        # text; drop only this mode's runs of an older arm text.
+        runs = [r for r in json.loads(RESULTS.read_text()).get("runs", [])
+                if mode_of(r) != mode or (r["model"] == MODEL and r["arms_sha"] == sha)]
+    runs.append({"generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                 "model": MODEL, "arms_sha": sha, "mode": mode, "system": arms(), "results": out})
+    STATE.mkdir(parents=True, exist_ok=True)
+    RESULTS.write_text(json.dumps({"runs": runs}, ensure_ascii=False, indent=2))
+
+
+# ---------------------------------------------------------------- summary
+
+def summarize(mode):
+    runs = [r for r in json.loads(RESULTS.read_text())["runs"] if mode_of(r) == mode]
+    if not runs:
+        sys.exit(f"brevity-eval-agentic: no {mode} runs in {RESULTS}")
+    last = runs[-1]
+    runs = [r for r in runs if r["arms_sha"] == last["arms_sha"] and r["model"] == last["model"]]
+    rows = [x for r in runs for x in r["results"]]
+    for x in rows:
+        if x["task"] in ANSWER_ONLY:
+            solved, facts, proof = TASKS[x["task"]][1](None, x["final"])
+            x.update(solved=bool(solved), facts=bool(facts), proof=proof)
+    med = lambda xs: round(statistics.median(xs)) if xs else None
+    per_arm = {}
+    for arm in ("baseline", "terse", "brevity"):
+        xs = [x for x in rows if x["arm"] == arm]
+        if not xs:
+            continue
+        ok = [x for x in xs if x["solved"]]
+        proof = [x for x in xs if x["proof"] is not None]
+        per_arm[arm] = {
+            "runs": len(xs),
+            "solved": f"{len(ok)}/{len(xs)}",
+            "errors": sum(x["is_error"] for x in xs),
+            "final_chars_median": med([x["final_chars"] for x in ok]),
+            "narration_per_call_median": med([x["narration_per_call"] for x in ok]),
+            "narration_chars_median": med([x["narration"] for x in ok]),
+            "narration_blocks_median": med([x.get("narration_blocks", 0) for x in ok]),
+            "tool_calls_median": med([x["calls"] for x in ok]),
+            "retold_mean": round(statistics.mean(x["retold"] for x in ok), 2) if ok else None,
+            "facts": f"{sum(x['facts'] for x in xs)}/{len(xs)}",
+            "proof": f"{sum(bool(x['proof']) for x in proof)}/{len(proof)}",
+            "preamble": sum(x["preamble"] for x in xs),
+            "closing_offer": sum(x["offer"] for x in xs),
+            "fix_question": sum(x.get("fix_question", False) for x in xs),
+            "output_tokens_median": med([x["output_tokens"] for x in xs if x["output_tokens"]]),
+            "cost_usd": round(sum(x["cost_usd"] or 0 for x in xs), 2),
+        }
+    # Paired by task and run index: the same task in the same run, two arms.
+    def paired(x, y, key):
+        pairs = []
+        for r in runs:
+            by = {(e["task"], e["arm"]): e for e in r["results"]}
+            for t in TASKS:
+                a, b = by.get((t, x)), by.get((t, y))
+                if a and b and a["solved"] and b["solved"] and b[key]:
+                    pairs.append(round((a[key] / b[key] - 1) * 100))
+        return {"median_pct": med(pairs), "n": len(pairs)}
+    keys = ("final_chars", "narration", "narration_per_call", "output_tokens")
+    summary = {
+        "generated_at": last["generated_at"], "model": last["model"], "arms_sha": last["arms_sha"],
+        "mode": mode, "runs": len(runs), "per_arm": per_arm,
+        "brevity_vs_terse": {k: paired("brevity", "terse", k) for k in keys},
+        "brevity_vs_baseline": {k: paired("brevity", "baseline", k) for k in keys},
+    }
+    out = SUMMARY if mode == "silent" else SUMMARY.with_name(f"agentic-{mode}-summary.json")
+    out.write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    opt = lambda name, default: args[args.index(name) + 1] if name in args else default
+    mode = "narrate" if "--narrate" in args else "silent"
+    if "--summarize" not in args:
+        tasks = [int(t) for t in opt("--tasks", "1,2,3,4,5").split(",")]
+        arm_names = opt("--arms", "baseline,terse,brevity").split(",")
+        for _ in range(int(opt("--runs", "1"))):
+            measure(tasks, arm_names, "--keep" in args, mode)
+    summarize(mode)

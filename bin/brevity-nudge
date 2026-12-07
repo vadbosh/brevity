@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# brevity-nudge: repeat rules/brevity.md in one line on every prompt.
+#
+# The rule itself is loaded once, at session start, and fades over a long
+# session; caveman stayed in force only because its hook re-injected a line on
+# every prompt. This is that mechanism without the plugin.
+#
+#   Claude Code, Codex  UserPromptSubmit hook: prints the JSON below, which both
+#                       read as hookSpecificOutput.additionalContext
+#   Opencode            hooks/opencode/brevity-nudge.ts runs this once and puts
+#                       the line into the system prompt of every request
+#   bin/brevity-eval    runs this too, so the benchmark measures the shipped text
+#
+# Copied to ~/.local/bin and wired by install.sh (lib/wire.py).
+set -euo pipefail
+
+LINE='Brevity (rules/brevity.md): answer concisely, answer first; no preamble, closing recap or closing offer; do not retell tool output; one line per phase of a tool run; never cut a negation, number, path, command, error string or warning; proof output and sections other rules require stay; a reader who asks for more detail or progress updates, or did not follow, gets it.'
+
+# The hook payload on stdin is not needed; drain it so the writer never blocks.
+[ -t 0 ] || cat >/dev/null
+
+if [ "${1:-}" = "--text" ]; then
+  printf '%s\n' "$LINE"
+else
+  # jq escapes the line, so a quote or backslash in it cannot break the JSON.
+  jq -cn --arg c "$LINE" '{hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: $c}}'
+fi
