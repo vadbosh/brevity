@@ -145,10 +145,14 @@ The result is the net saving per turn with a 95% confidence interval. When a
 group has fewer than 10 sessions, the report says there is not enough data.
 
 For a status line, `brevity-stats --write-cache` writes the same JSON to
-`~/.local/state/brevity/stats.json`. Its `hud` field is a short label. While
-the data is short, it is `brev A/B 3/14`: sessions in the control group and in
-the reminder group. Then it is `brev −12% [−20..−4]`: the change in the cost of
-a turn with the reminder, and its 95% interval. The report reads every transcript, so
+`~/.local/state/brevity/stats.json`. Its `hud` field is a short label:
+
+- `brevity: collecting 7/20` — sessions collected so far, 10 needed in each
+  group;
+- `brevity: −12% tokens` — with the reminder, one turn costs 12% fewer tokens
+  than without it, the reminder's own price included;
+- `brevity: no effect` — the 95% interval includes 0, so no difference is
+  shown. The report reads every transcript, so
 a status line must read this file and not run `brevity-stats` on each redraw.
 
 The test does not measure the rule file. Both groups load `rules/brevity.md`,

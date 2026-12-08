@@ -42,10 +42,12 @@ Usage:
   brevity-stats --write-cache        write the JSON to $XDG_STATE_HOME/brevity/stats.json,
                                      with a short "hud" label, for a status line
 
-The "hud" label is for Claude Code: `brev A/B 3/14` (control/treat sessions)
-until each group has MIN_SESSIONS, then `brev −12% [−20..−4]`: how the cost of
-a turn changes with the reminder, and its 95 % interval. A status line reads
-the file; it must not run this on every redraw.
+The "hud" label is for Claude Code's status line:
+  brevity: collecting 7/20  collecting: sessions towards MIN_SESSIONS per group
+  brevity: −12% tokens      the cost of a turn with the reminder, against
+                            without; the 95 % interval does not include 0
+  brevity: no effect        the interval includes 0: no difference shown
+A status line reads the file; it must not run this on every redraw.
 """
 import argparse
 import datetime as dt
@@ -258,13 +260,17 @@ def signed(v):
 def hud_label(res):
     """A short label for Claude Code's status line; see the module docstring."""
     s = res["agents"].get("claude")
-    if not s:
-        return "brev A/B 0/0"
-    if not s["enough"] or s.get("ci95_pct") is None:
-        return f"brev A/B {s['control']['sessions']}/{s['treat']['sessions']}"
-    # Saving > 0 means a cheaper turn; the label shows the change of cost.
+    c = s["control"]["sessions"] if s else 0
+    t = s["treat"]["sessions"] if s else 0
+    if not s or not s["enough"] or s.get("ci95_pct") is None:
+        # Progress towards MIN_SESSIONS in each group.
+        done = min(c, MIN_SESSIONS) + min(t, MIN_SESSIONS)
+        return f"brevity: collecting {done}/{2 * MIN_SESSIONS}"
     lo, hi = s["ci95_pct"]
-    return f"brev {signed(-s['net_saving_pct'])}% [{signed(-hi)}..{signed(-lo)}]"
+    if lo <= 0 <= hi:
+        return "brevity: no effect"
+    # Saving > 0 means a cheaper turn; the label shows the change of cost.
+    return f"brevity: {signed(-s['net_saving_pct'])}% tokens"
 
 
 def write_cache(res, path):

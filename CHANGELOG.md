@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — 2026-12-08
+
+- **The status-line label says what it means.** `brev A/B 3/14` and
+  `brev −12% [−20..−4]` were not readable without an explanation. The label
+  is now `brevity: collecting 7/20`, then `brevity: −12% tokens`, or
+  `brevity: no effect` when the 95% interval includes 0.
+
 ## 0.3.0 — 2026-12-08
 
 - **A label for a status line.** `brevity-stats --write-cache` writes the

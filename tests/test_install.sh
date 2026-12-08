@@ -154,10 +154,10 @@ stats --since 2026-12-09 --json > "$TMP/stats.json"
 check "--since filters sessions out"    '[ "$(sj ".agents | length")" = 0 ]'
 check "text report names the arms"     'stats | grep -q "net saving: 206 tokens/turn"'
 stats --json > "$TMP/stats.json"
-check "the label counts sessions while data is short" '[ "$(sj .hud)" = "brev A/B 1/1" ]'
+check "the label counts sessions while data is short" '[ "$(sj .hud)" = "brevity: collecting 2/20" ]'
 stats --write-cache "$TMP/cache/stats.json" > "$TMP/out"
 check "--write-cache writes the JSON, prints only the path" \
-      '[ "$(jq -r .hud "$TMP/cache/stats.json")" = "brev A/B 1/1" ] && [ "$(cat "$TMP/out")" = "wrote $TMP/cache/stats.json" ]'
+      '[ "$(jq -r .hud "$TMP/cache/stats.json")" = "brevity: collecting 2/20" ] && [ "$(cat "$TMP/out")" = "wrote $TMP/cache/stats.json" ]'
 # Ten sessions a group: T1 and C1 copied, the same numbers in each.
 for i in $(seq 1 10); do
     cp "$TMP/tr/T1.jsonl" "$TMP/tr/T1-$i.jsonl"; cp "$TMP/tr/C1.jsonl" "$TMP/tr/C1-$i.jsonl"
@@ -166,7 +166,14 @@ for i in $(seq 1 10); do
 done > "$TMP/ab.jsonl"
 stats --json > "$TMP/stats.json"
 # 94.3 against 300 a turn: the reminder's arm costs 69 % less.
-check "enough data: the label shows the change and its interval" '[ "$(sj .hud)" = "brev −69% [−69..−69]" ]'
+check "enough data: the label shows the change and its interval" '[ "$(sj .hud)" = "brevity: −69% tokens" ]'
+# Control half 300, half 90 a turn: the interval spans 0, no difference shown.
+for i in $(seq 1 5); do
+    printf '{"ts":"2026-12-08T00:00:00Z","session_id":"C1-%d","arm":"control","transcript_path":"%s"}\n' "$i" "$TMP/tr/T1-$i.jsonl"
+done > "$TMP/ab2.jsonl"
+grep -v '"C1-[1-5]"' "$TMP/ab.jsonl" >> "$TMP/ab2.jsonl"
+HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab2.jsonl" --line-tokens 10 --json > "$TMP/stats.json"
+check "interval spans 0: the label says no effect" '[ "$(sj .hud)" = "brevity: no effect" ]'
 
 echo
 echo "$pass passed, $fail failed"
