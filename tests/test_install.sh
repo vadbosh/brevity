@@ -175,6 +175,28 @@ grep -v '"C1-[1-5]"' "$TMP/ab.jsonl" >> "$TMP/ab2.jsonl"
 HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab2.jsonl" --line-tokens 10 --json > "$TMP/stats.json"
 check "interval spans 0: the label says no effect" '[ "$(sj .hud)" = "brevity: no effect" ]'
 
+echo "── brevity-stats --hud-line ──"
+hs="$TMP/hs"; mkdir -p "$hs"
+hud() { printf '{"session_id":"%s","transcript_path":"%s"}' "$1" "${2:-}" \
+        | HOME="$H" "$SRC/bin/brevity-stats" --log "$hs/ab.jsonl" --line-tokens 10 --hud-line; }
+check "no A/B log: prints nothing" '[ -z "$(hud T1)" ]'
+printf '{"ts":"2026-12-08T00:00:00Z","session_id":"T1","arm":"treat","transcript_path":"%s"}\n' "$TMP/tr/T1.jsonl" > "$hs/ab.jsonl"
+printf '{"agents":{"claude":{"enough":false,"control":{"sessions":0},"treat":{"sessions":1}}}}\n' > "$hs/stats.json"
+# T1: 90 output + 4.3 reminder a turn.
+check "collecting: the count and this session" \
+      '[ "$(hud T1)" = "brevity: collecting 1/20 · this session: 94 tokens/turn" ]'
+check "a session not in the log: the count only" '[ "$(hud NOPE)" = "brevity: collecting 1/20" ]'
+printf '{"agents":{"claude":{"enough":true,"ci95_pct":[-80,-60],"net_saving_pct":-70,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
+check "enough data: result, this session, the reference" \
+      '[ "$(hud T1)" = "brevity: +70% tokens · this session: 94/turn, without reminder: 5.6k" ]'
+a d 5000 >> "$TMP/tr/T1.jsonl"
+check "this session is cached for a minute" '[ "$(hud T1)" = "brevity: +70% tokens · this session: 94/turn, without reminder: 5.6k" ]'
+check "a fresh cache is not refreshed" '[ "$(jq -r .agents.claude.control.cost_per_turn_median "$hs/stats.json")" = 5600 ]'
+touch -d '7 hours ago' "$hs/stats.json"
+hud T1 >/dev/null
+for _ in $(seq 1 30); do [ "$(jq -r '.hud // empty' "$hs/stats.json")" = "brevity: collecting 1/20" ] && break; sleep 0.1; done
+check "a stale cache is rebuilt in the background" '[ "$(jq -r .hud "$hs/stats.json")" = "brevity: collecting 1/20" ]'
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

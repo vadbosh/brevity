@@ -147,16 +147,28 @@ A session counts only when its transcript has at least one answered prompt.
 A session closed before the first answer is not counted, so the count grows
 slower than the number of sessions started.
 
-For a status line, `brevity-stats --write-cache` writes the same JSON to
-`~/.local/state/brevity/stats.json`. Its `hud` field is a short label:
+For the Claude Code status line, `brevity-stats --hud-line` prints one line.
+It reads the status-line JSON on stdin:
 
-- `brevity: collecting 7/20` — sessions collected so far, 10 needed in each
-  group;
+```
+brevity: −12% tokens · this session: 6.2k/turn, without reminder: 5.6k
+```
+
 - `brevity: −12% tokens` — with the reminder, one turn costs 12% fewer tokens
-  than without it, the reminder's own price included;
-- `brevity: no effect` — the 95% interval includes 0, so no difference is
-  shown. The report reads every transcript, so
-a status line must read this file and not run `brevity-stats` on each redraw.
+  than without it, the reminder's own price included. This is the saving.
+  `brevity: no effect` means the 95% interval includes 0: no difference is
+  shown. `brevity: collecting 7/20` means the data is short: 10 sessions are
+  needed in each group.
+- `this session: 6.2k/turn` — what one turn of the current session costs.
+- `without reminder: 5.6k` — what one turn costs in a typical session without
+  the reminder. It is a reference, not a saving: the two differ mostly by the
+  task. One session cannot show a saving, because the same session without the
+  reminder does not exist.
+
+The full report reads every transcript, so `--hud-line` never runs it. It
+reads `~/.local/state/brevity/stats.json` and rebuilds it in the background
+when it is older than 6 hours (`brevity-stats --write-cache` rebuilds it now).
+The current session's number is recomputed at most once a minute.
 
 The test does not measure the rule file. Both groups load `rules/brevity.md`,
 so the result is what the reminder adds on top of the rule. To turn the test

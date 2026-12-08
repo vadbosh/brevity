@@ -41,6 +41,8 @@ Usage:
   brevity-stats --json               the same, machine-readable
   brevity-stats --write-cache        write the JSON to $XDG_STATE_HOME/brevity/stats.json,
                                      with a short "hud" label, for a status line
+  brevity-stats --hud-line           one line for the Claude Code status line (its JSON on stdin):
+                                     the A/B result and this session's cost per turn
 
 The "hud" label is for Claude Code's status line:
   brevity: collecting 7/20  collecting: sessions towards MIN_SESSIONS per group
@@ -51,12 +53,14 @@ A status line reads the file; it must not run this on every redraw.
 """
 import argparse
 import datetime as dt
+import fcntl
 import json
 import os
 import random
 import statistics
 import subprocess
 import sys
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -65,6 +69,8 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "brevi
 NUDGE = Path(__file__).resolve().parent / "brevity-nudge"
 MIN_SESSIONS = 10
 BOOT = 2000
+CACHE_TTL = 6 * 3600    # the full report, refreshed in the background
+SESSION_TTL = 60        # one session's cost per turn, for the status line
 
 
 # ---------------------------------------------------------------- the log
@@ -280,6 +286,122 @@ def write_cache(res, path):
     tmp.replace(path)
 
 
+def session_row(sid, s, a):
+    """One session's numbers, or the reason it is skipped."""
+    if len(s["arms"]) != 1:
+        return "both_arms"
+    path = find_transcript(sid, s["transcript"])
+    if path is None:
+        return "no_transcript"
+    agent = "codex" if is_codex(path) else "claude"
+    turns, models = (turns_codex if agent == "codex" else turns_claude)(path)
+    if not turns:
+        return "no_turns"
+    arm = next(iter(s["arms"]))
+    n = len(turns)
+    oh = overhead(turns, a) if arm == "treat" else 0.0
+    opt = sum(o for o, _ in turns) / n
+    return {"session_id": sid, "agent": agent, "arm": arm, "turns": n,
+            "model": models.most_common(1)[0][0] if models else None,
+            "output_per_turn": opt, "overhead_per_turn": oh / n,
+            "cost_per_turn": opt + oh / n}
+
+
+def compute(a):
+    skipped = Counter(both_arms=0, no_transcript=0, no_turns=0)
+    rows = defaultdict(list)
+    for sid, s in read_log(a.log, a.since).items():
+        r = session_row(sid, s, a)
+        if isinstance(r, str):
+            skipped[r] += 1
+        elif a.agent in ("all", r["agent"]):
+            rows[r["agent"]].append(r)
+    res = {"log": str(a.log), "since": a.since,
+           "assumptions": {"line_tokens": a.line_tokens, "io_ratio": a.io_ratio,
+                           "cache_write": a.cache_write, "cache_read": a.cache_read},
+           "skipped": dict(skipped),
+           "agents": {ag: summarise(rs, a) for ag, rs in sorted(rows.items())}}
+    res["hud"] = hud_label(res)
+    res["generated_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    return res
+
+
+# ---------------------------------------------------------------- status line
+
+def kfmt(v):
+    return f"{v / 1000:.1f}k" if v >= 1000 else str(round(v))
+
+
+def refresh_in_background(a, cache):
+    """Start `--write-cache` detached when the cache is missing or stale."""
+    try:
+        if time.time() - cache.stat().st_mtime < CACHE_TTL:
+            return
+    except OSError:
+        pass
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--log", str(a.log),
+                      "--write-cache", str(cache)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def this_session(a, sid, transcript):
+    """Cost per turn of the session the status line belongs to, at most once a minute."""
+    if not sid or "/" in sid:
+        return None
+    mem = a.log.parent / "hud" / f"{sid}.json"
+    try:
+        m = json.loads(mem.read_text())
+        if time.time() - m["at"] < SESSION_TTL:
+            return m["cost"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    s = read_log(a.log, None).get(sid)
+    if s is None:
+        return None
+    if transcript:
+        s["transcript"] = transcript
+    if a.line_tokens is None:
+        a.line_tokens = line_tokens()
+    r = session_row(sid, s, a)
+    cost = None if isinstance(r, str) else r["cost_per_turn"]
+    try:
+        mem.parent.mkdir(parents=True, exist_ok=True)
+        mem.write_text(json.dumps({"at": time.time(), "cost": cost}))
+    except OSError:
+        pass
+    return cost
+
+
+def hud_line(a):
+    """The status-line line: the A/B result, then this session's cost per turn.
+
+    Reads Claude Code's status-line JSON on stdin (session_id, transcript_path).
+    Prints nothing when there is no A/B log. Never runs the full report here.
+    """
+    if not a.log.exists():
+        return ""
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        payload = {}
+    cache = a.log.parent / "stats.json"
+    refresh_in_background(a, cache)
+    try:
+        res = json.loads(cache.read_text())
+    except (OSError, ValueError):
+        res = {"agents": {}}
+    line = hud_label(res)
+    cost = this_session(a, payload.get("session_id"), payload.get("transcript_path"))
+    if cost is None:
+        return line
+    s = res["agents"].get("claude") or {}
+    base = (s.get("control") or {}).get("cost_per_turn_median") if s.get("enough") else None
+    if base is None:
+        return f"{line} · this session: {kfmt(cost)} tokens/turn"
+    return f"{line} · this session: {kfmt(cost)}/turn, without reminder: {kfmt(base)}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--log", type=Path, default=STATE / "ab.jsonl")
@@ -288,51 +410,34 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--write-cache", nargs="?", type=Path, const=STATE / "stats.json", default=None,
                     metavar="PATH", help="write the JSON there (default: %(const)s) and print nothing else")
+    ap.add_argument("--hud-line", action="store_true",
+                    help="print the status-line line; Claude Code's status-line JSON on stdin")
     ap.add_argument("--line-tokens", type=int, default=None, help="tokens in the reminder line (default: chars / 4)")
     ap.add_argument("--io-ratio", type=float, default=5.0, help="output price / input price")
     ap.add_argument("--cache-write", type=float, default=2.0, help="cache write price / input price")
     ap.add_argument("--cache-read", type=float, default=0.1, help="cache read price / input price")
     a = ap.parse_args()
+
+    if a.hud_line:
+        out = hud_line(a)
+        if out:
+            print(out)
+        return
     if a.line_tokens is None:
         a.line_tokens = line_tokens()
-
-    skipped = Counter(both_arms=0, no_transcript=0, no_turns=0)
-    rows = defaultdict(list)
-    for sid, s in read_log(a.log, a.since).items():
-        if len(s["arms"]) != 1:
-            skipped["both_arms"] += 1
-            continue
-        path = find_transcript(sid, s["transcript"])
-        if path is None:
-            skipped["no_transcript"] += 1
-            continue
-        agent = "codex" if is_codex(path) else "claude"
-        if a.agent not in ("all", agent):
-            continue
-        turns, models = (turns_codex if agent == "codex" else turns_claude)(path)
-        if not turns:
-            skipped["no_turns"] += 1
-            continue
-        arm = next(iter(s["arms"]))
-        n = len(turns)
-        oh = overhead(turns, a) if arm == "treat" else 0.0
-        opt = sum(o for o, _ in turns) / n
-        rows[agent].append({"session_id": sid, "arm": arm, "turns": n,
-                            "model": models.most_common(1)[0][0] if models else None,
-                            "output_per_turn": opt, "overhead_per_turn": oh / n,
-                            "cost_per_turn": opt + oh / n})
-
-    res = {"log": str(a.log), "since": a.since,
-           "assumptions": {"line_tokens": a.line_tokens, "io_ratio": a.io_ratio,
-                           "cache_write": a.cache_write, "cache_read": a.cache_read},
-           "skipped": dict(skipped),
-           "agents": {ag: summarise(rs, a) for ag, rs in sorted(rows.items())}}
-    res["hud"] = hud_label(res)
-    res["generated_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     if a.write_cache:
-        write_cache(res, a.write_cache)
+        # One refresh at a time: a status line may start several.
+        a.write_cache.parent.mkdir(parents=True, exist_ok=True)
+        with open(a.write_cache.with_suffix(".lock"), "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return
+            write_cache(compute(a), a.write_cache)
         print(f"wrote {a.write_cache}")
-    elif a.json:
+        return
+    res = compute(a)
+    if a.json:
         json.dump(res, sys.stdout, indent=2)
         print()
     else:

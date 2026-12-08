@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-08
+
+- **`brevity-stats --hud-line`**: one line for the Claude Code status line,
+  `brevity: −12% tokens · this session: 6.2k/turn, without reminder: 5.6k`.
+  It reads the status-line JSON on stdin and only the caches: the full report
+  in `stats.json` is rebuilt in the background when older than 6 hours, and
+  the current session's cost per turn at most once a minute. The reader asked
+  for the current session; one session cannot show a saving, so it gets its
+  cost per turn next to a typical one without the reminder.
+- `--write-cache` takes a lock, so several status lines start one rebuild.
+- README: the status-line list had a sentence glued to its last item.
 
 - **README: which sessions count.** A session is counted only when its
   transcript has at least one answered prompt, so the A/B counter grows
