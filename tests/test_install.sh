@@ -154,10 +154,10 @@ stats --since 2026-12-09 --json > "$TMP/stats.json"
 check "--since filters sessions out"    '[ "$(sj ".agents | length")" = 0 ]'
 check "text report names the arms"     'stats | grep -q "net saving: 206 tokens/turn"'
 stats --json > "$TMP/stats.json"
-check "the label counts sessions while data is short" '[ "$(sj .hud)" = "brevity: collecting 2/20" ]'
+check "the label counts sessions while data is short" '[ "$(sj .hud)" = "brev: collecting 2/20" ]'
 stats --write-cache "$TMP/cache/stats.json" > "$TMP/out"
 check "--write-cache writes the JSON, prints only the path" \
-      '[ "$(jq -r .hud "$TMP/cache/stats.json")" = "brevity: collecting 2/20" ] && [ "$(cat "$TMP/out")" = "wrote $TMP/cache/stats.json" ]'
+      '[ "$(jq -r .hud "$TMP/cache/stats.json")" = "brev: collecting 2/20" ] && [ "$(cat "$TMP/out")" = "wrote $TMP/cache/stats.json" ]'
 # Ten sessions a group: T1 and C1 copied, the same numbers in each.
 for i in $(seq 1 10); do
     cp "$TMP/tr/T1.jsonl" "$TMP/tr/T1-$i.jsonl"; cp "$TMP/tr/C1.jsonl" "$TMP/tr/C1-$i.jsonl"
@@ -166,14 +166,14 @@ for i in $(seq 1 10); do
 done > "$TMP/ab.jsonl"
 stats --json > "$TMP/stats.json"
 # 94.3 against 300 a turn: the reminder's arm costs 69 % less.
-check "enough data: the label shows the change and its interval" '[ "$(sj .hud)" = "brevity: −69% tokens" ]'
+check "enough data: the label shows the change and its interval" '[ "$(sj .hud)" = "brev: −69% tokens" ]'
 # Control half 300, half 90 a turn: the interval spans 0, no difference shown.
 for i in $(seq 1 5); do
     printf '{"ts":"2026-12-08T00:00:00Z","session_id":"C1-%d","arm":"control","transcript_path":"%s"}\n' "$i" "$TMP/tr/T1-$i.jsonl"
 done > "$TMP/ab2.jsonl"
 grep -v '"C1-[1-5]"' "$TMP/ab.jsonl" >> "$TMP/ab2.jsonl"
 HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab2.jsonl" --line-tokens 10 --json > "$TMP/stats.json"
-check "interval spans 0: the label says no effect" '[ "$(sj .hud)" = "brevity: no effect" ]'
+check "interval spans 0: the label says no effect" '[ "$(sj .hud)" = "brev: no effect" ]'
 
 echo "── brevity-stats --hud-line ──"
 hs="$TMP/hs"; mkdir -p "$hs"
@@ -184,18 +184,18 @@ printf '{"ts":"2026-12-08T00:00:00Z","session_id":"T1","arm":"treat","transcript
 printf '{"agents":{"claude":{"enough":false,"control":{"sessions":0},"treat":{"sessions":1}}}}\n' > "$hs/stats.json"
 # T1: 90 output + 4.3 reminder a turn.
 check "collecting: the count and this session" \
-      '[ "$(hud T1)" = "brevity: collecting 1/20 · this session: 94 tokens/turn" ]'
-check "a session not in the log: the count only" '[ "$(hud NOPE)" = "brevity: collecting 1/20" ]'
+      '[ "$(hud T1)" = "brev: collecting 1/20 · this ses: 94/turn" ]'
+check "a session not in the log: the count only" '[ "$(hud NOPE)" = "brev: collecting 1/20" ]'
 printf '{"agents":{"claude":{"enough":true,"ci95_pct":[-80,-60],"net_saving_pct":-70,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
 check "enough data: result, this session, the reference" \
-      '[ "$(hud T1)" = "brevity: +70% tokens · this session: 94/turn, without reminder: 5.6k" ]'
+      '[ "$(hud T1)" = "brev: +70% tokens · this ses: 94/turn, without rem: 5.6k" ]'
 a d 5000 >> "$TMP/tr/T1.jsonl"
-check "this session is cached for a minute" '[ "$(hud T1)" = "brevity: +70% tokens · this session: 94/turn, without reminder: 5.6k" ]'
+check "this session is cached for a minute" '[ "$(hud T1)" = "brev: +70% tokens · this ses: 94/turn, without rem: 5.6k" ]'
 check "a fresh cache is not refreshed" '[ "$(jq -r .agents.claude.control.cost_per_turn_median "$hs/stats.json")" = 5600 ]'
 touch -d '7 hours ago' "$hs/stats.json"
 hud T1 >/dev/null
-for _ in $(seq 1 30); do [ "$(jq -r '.hud // empty' "$hs/stats.json")" = "brevity: collecting 1/20" ] && break; sleep 0.1; done
-check "a stale cache is rebuilt in the background" '[ "$(jq -r .hud "$hs/stats.json")" = "brevity: collecting 1/20" ]'
+for _ in $(seq 1 30); do [ "$(jq -r '.hud // empty' "$hs/stats.json")" = "brev: collecting 1/20" ] && break; sleep 0.1; done
+check "a stale cache is rebuilt in the background" '[ "$(jq -r .hud "$hs/stats.json")" = "brev: collecting 1/20" ]'
 
 echo
 echo "$pass passed, $fail failed"

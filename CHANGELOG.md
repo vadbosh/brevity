@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1 — 2026-12-08
+
+- **A shorter status line**, as the reader asked:
+  `brev: −12% tokens · this ses: 6.2k/turn, without rem: 5.6k`.
+
 ## 0.4.0 — 2026-12-08
 
 - **`brevity-stats --hud-line`**: one line for the Claude Code status line,
