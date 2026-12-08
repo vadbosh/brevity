@@ -25,7 +25,6 @@ set -euo pipefail
 
 LINE='Brevity (rules/brevity.md): answer concisely, answer first; no preamble, closing recap or closing offer; do not retell tool output; one line per phase of a tool run; never cut a negation, number, path, command, error string or warning; proof output and sections other rules require stay; a reader who asks for more detail or progress updates, or did not follow, gets it.'
 CONTROL_PCT=20
-LOG="${XDG_STATE_HOME:-$HOME/.local/state}/brevity/ab.jsonl"
 
 if [ "${1:-}" = "--text" ]; then
   # The payload on stdin is not needed; drain it so the writer never blocks.
@@ -40,8 +39,13 @@ payload=''
 # The A/B test must never break the hook: any failure below leaves arm=treat.
 arm=treat
 sid=''
-if [ "${BREVITY_AB:-on}" != off ] && [ -n "$payload" ]; then
-  sid="$(jq -r '.session_id // empty' <<<"$payload" 2>/dev/null || true)"
+# No HOME and no XDG_STATE_HOME: nowhere to log, so no test — never an error.
+state="${XDG_STATE_HOME:-${HOME:+$HOME/.local/state}}"
+LOG="${state:+$state/brevity/ab.jsonl}"
+if [ "${BREVITY_AB:-on}" != off ] && [ -n "$payload" ] && [ -n "$LOG" ]; then
+  # The first JSON value only, and only a string id. The payload goes on
+  # stdin, never in argv: a prompt over 128 KiB would not fit there.
+  sid="$(jq -rn 'input | objects | .session_id | strings' <<<"$payload" 2>/dev/null | head -1 || true)"
 fi
 if [ -n "$sid" ]; then
   # sha256sum on Linux, shasum on macOS.
@@ -50,8 +54,8 @@ if [ -n "$sid" ]; then
   {
     mkdir -p "$(dirname "$LOG")" &&
       jq -cn --arg s "$sid" --arg a "$arm" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        --argjson p "$payload" \
-        '{ts: $ts, session_id: $s, arm: $a, transcript_path: ($p.transcript_path // null)}' >>"$LOG"
+        'input | {ts: $ts, session_id: $s, arm: $a, transcript_path: ((.transcript_path | strings) // null)}' \
+        <<<"$payload" >>"$LOG"
   } 2>/dev/null || true
 fi
 

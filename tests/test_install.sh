@@ -177,25 +177,66 @@ check "interval spans 0: the label says no effect" '[ "$(sj .hud)" = "brev: no e
 
 echo "── brevity-stats --hud-line ──"
 hs="$TMP/hs"; mkdir -p "$hs"
-hud() { printf '{"session_id":"%s","transcript_path":"%s"}' "$1" "${2:-}" \
-        | HOME="$H" "$SRC/bin/brevity-stats" --log "$hs/ab.jsonl" --line-tokens 10 --hud-line; }
+hudraw() { HOME="$H" "$SRC/bin/brevity-stats" --log "$hs/ab.jsonl" --line-tokens 10 --hud-line; }
+hud() { printf '{"session_id":"%s","transcript_path":"%s"}' "$1" "${2:-}" | hudraw; }
+# Wait until a background rebuild has written FILE (up to 3 s).
+settle() { for _ in $(seq 1 30); do [ -s "$1" ] && [ ! -e "${1%.json}.refreshing" ] && return 0; sleep 0.1; done; return 1; }
 check "no A/B log: prints nothing" '[ -z "$(hud T1)" ]'
 printf '{"ts":"2026-12-08T00:00:00Z","session_id":"T1","arm":"treat","transcript_path":"%s"}\n' "$TMP/tr/T1.jsonl" > "$hs/ab.jsonl"
 printf '{"agents":{"claude":{"enough":false,"control":{"sessions":0},"treat":{"sessions":1}}}}\n' > "$hs/stats.json"
+check "first redraw: the count only, this session computes in the background" '[ "$(hud T1)" = "brev: collecting 1/20" ]'
+settle "$hs/hud/T1.json"
 # T1: 90 output + 4.3 reminder a turn.
-check "collecting: the count and this session" \
+check "next redraw: turns and this session" \
       '[ "$(hud T1)" = "2 turns · brev: collecting 1/20 · this ses: 94/turn" ]'
-check "a session not in the log: the count only" '[ "$(hud NOPE)" = "brev: collecting 1/20" ]'
-printf '{"agents":{"claude":{"enough":true,"ci95_pct":[-80,-60],"net_saving_pct":-70,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
+hud NOPE >/dev/null; settle "$hs/hud/NOPE.json"
+check "a session not in the log: the count only, and the miss is cached" \
+      '[ "$(hud NOPE)" = "brev: collecting 1/20" ] && [ "$(jq -r .cost "$hs/hud/NOPE.json")" = null ]'
+printf '{"agents":{"claude":{"enough":true,"ci95":[-4500,-3400],"net_saving_per_turn":-3920,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
 check "enough data: result, this session, the reference" \
       '[ "$(hud T1)" = "2 turns · brev: +70% tokens · this ses: 94/turn, without rem: 5.6k" ]'
-a d 5000 >> "$TMP/tr/T1.jsonl"
-check "this session is cached for a minute" '[ "$(hud T1)" = "2 turns · brev: +70% tokens · this ses: 94/turn, without rem: 5.6k" ]'
-check "a fresh cache is not refreshed" '[ "$(jq -r .agents.claude.control.cost_per_turn_median "$hs/stats.json")" = 5600 ]'
+printf '{"agents":{"claude":{"enough":true,"ci95":[17,280],"net_saving_per_turn":150,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
+check "an interval of 0.3..5 % is an effect, not \"no effect\"" '[ "$(printf "{}" | hudraw)" = "brev: −3% tokens" ]'
+printf '{"agents":{"claude":{"enough":true,"ci95":[5,40],"net_saving_per_turn":20,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
+check "under 1 %: one decimal, never 0%" '[ "$(printf "{}" | hudraw)" = "brev: −0.4% tokens" ]'
+a e 5000 >> "$TMP/tr/T1.jsonl"
+check "this session is cached for a minute" '[ "$(hud T1 | sed "s/ · brev.*//")" = "2 turns" ] && [ "$(jq -r .turns "$hs/hud/T1.json")" = 2 ]'
+check "a fresh cache is not refreshed" '[ ! -e "$hs/stats.refreshing" ] && [ "$(jq -r .agents.claude.control.cost_per_turn_median "$hs/stats.json")" = 5600 ]'
 touch -d '7 hours ago' "$hs/stats.json"
-hud T1 >/dev/null
-for _ in $(seq 1 30); do [ "$(jq -r '.hud // empty' "$hs/stats.json")" = "brev: collecting 1/20" ] && break; sleep 0.1; done
+hud T1 >/dev/null; settle "$hs/stats.json"
 check "a stale cache is rebuilt in the background" '[ "$(jq -r .hud "$hs/stats.json")" = "brev: collecting 1/20" ]'
+touch -d '7 hours ago' "$hs/stats.json"; touch "$hs/stats.refreshing"
+hud T1 >/dev/null; sleep 0.5
+check "a rebuild in flight is not started twice" '[ "$(jq -r .hud "$hs/stats.json")" = "brev: collecting 1/20" ] && [ "$(( $(date +%s) - $(stat -c %Y "$hs/stats.json") ))" -ge 3600 ]'
+rm "$hs/stats.refreshing"
+printf '{"error":"PermissionError: x"}\n' > "$hs/stats.json"
+check "a failed rebuild shows, and waits out its TTL" '[ "$(printf "{}" | hudraw)" = "brev: stats error" ] && [ ! -e "$hs/stats.refreshing" ]'
+for input in '[1]' '{"session_id":123}' '"x"' 'not json' '{"session_id":"a/../../b"}' '{"session_id":"**"}'; do
+    out="$(printf '%s' "$input" | hudraw 2>&1)"; rc=$?
+    check "odd stdin $input: no crash, the count only" '[ "$rc" -eq 0 ] && [ "$out" = "brev: stats error" ]'
+done
+printf '{"generated_at":"x"}\n' > "$hs/stats.json"
+check "stats.json without agents: no crash" '[ "$(printf "{}" | hudraw)" = "brev: collecting 0/20" ]'
+
+echo "── review fixes ──"
+check "--text with no HOME: rc 0, the line" 'env -u HOME -u XDG_STATE_HOME "$SRC/bin/brevity-nudge" --text </dev/null | grep -q "^Brevity"'
+check "hook with no HOME: rc 0, the JSON, no log" \
+      'printf "{\"session_id\":\"s-1\"}" | env -u HOME -u XDG_STATE_HOME "$SRC/bin/brevity-nudge" | jq -e .hookSpecificOutput >/dev/null'
+S2="$TMP/state2"
+big="$(head -c 200000 /dev/zero | tr '\0' x)"
+printf '{"session_id":"big1","prompt":"%s"}' "$big" | XDG_STATE_HOME="$S2" "$SRC/bin/brevity-nudge" >/dev/null
+check "a 200 KB prompt is still logged" 'grep -q "\"big1\"" "$S2/brevity/ab.jsonl"'
+printf '{"session_id":7}' | XDG_STATE_HOME="$S2" "$SRC/bin/brevity-nudge" >/dev/null
+check "a non-string session id is not logged" '[ "$(wc -l < "$S2/brevity/ab.jsonl")" -eq 1 ]'
+{ echo "$u"; a n1 100; printf '%s\n' '{"type":"user","message":{"content":"<task-notification>\n<task-id>x</task-id>"}}'; a n2 50; } > "$TMP/tr/N1.jsonl"
+printf '[1]\n' > "$TMP/tr/B1.jsonl"; echo "$u" >> "$TMP/tr/B1.jsonl"; a b1 10 >> "$TMP/tr/B1.jsonl"
+{ printf '{"ts":"2026-12-08T00:00:00Z","session_id":"N1","arm":"control","transcript_path":"%s"}\n' "$TMP/tr/N1.jsonl"
+  printf '{"ts":"2026-12-08T00:00:00Z","session_id":"B1","arm":"control","transcript_path":"%s"}\n' "$TMP/tr/B1.jsonl"
+  echo '{"ts":"2026-12-08T00:00:00Z","session_id":"**","arm":"control"}'; } > "$TMP/ab3.jsonl"
+HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab3.jsonl" --line-tokens 10 --json > "$TMP/stats.json"; rc=$?
+check "odd transcripts and a ** id: the report still runs" '[ "$rc" -eq 0 ]'
+check "a task notification is not a turn" '[ "$(sj .agents.claude.control.turns)" = 2 ]'
+check "a ** session id finds no transcript" '[ "$(sj .skipped.no_transcript)" = 1 ]'
 
 echo
 echo "$pass passed, $fail failed"

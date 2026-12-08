@@ -129,7 +129,7 @@ transcript path. The prompt text is not logged.
 
 ```bash
 bin/brevity-stats                     # Claude Code and Codex, every logged session
-bin/brevity-stats --since 2026-12-08  # sessions started on that day or later
+bin/brevity-stats --since 2026-12-08  # sessions started on that day (UTC) or later
 bin/brevity-stats --json
 ```
 
@@ -138,8 +138,10 @@ bin/brevity-stats --json
 the cost of one turn: the output tokens plus the price of the reminder itself.
 The reminder stays in the context, so every later API call reads it again from
 the cache. The report counts that input as output tokens at Anthropic prices.
-Output costs 5 times input, a cache write 2 times, a cache read 0.1 times. For
-Codex models, pass `--io-ratio` and `--cache-read`.
+Output costs 5 times input, a cache write 2 times, a cache read 0.1 times.
+These prices apply to every assistant in one run. For Codex models, run
+`--agent codex` with their own `--io-ratio` and `--cache-read`, and
+`--cache-write 1`: Codex has no cache-write premium.
 
 The result is the net saving per turn with a 95% confidence interval. When a
 group has fewer than 10 sessions, the report says there is not enough data.
@@ -167,10 +169,13 @@ It reads the status-line JSON on stdin:
   task. One session cannot show a saving, because the same session without the
   reminder does not exist.
 
-The full report reads every transcript, so `--hud-line` never runs it. It
-reads `~/.local/state/brevity/stats.json` and rebuilds it in the background
-when it is older than 6 hours (`brevity-stats --write-cache` rebuilds it now).
-The current session's number is recomputed at most once a minute.
+The status line runs on every redraw, so `--hud-line` computes nothing
+itself. It reads two caches in `~/.local/state/brevity/`: `stats.json`, the
+full report, and `hud/<session>.json`, the current session's numbers. A stale
+cache is rebuilt in the background: the report after 6 hours, the session
+after a minute. So a new session shows its numbers from the second redraw, and
+they lag by up to a minute. `brevity-stats --write-cache` rebuilds the report
+now. A failed rebuild shows `brev: stats error`; the error is in `stats.json`.
 
 The test does not measure the rule file. Both groups load `rules/brevity.md`,
 so the result is what the reminder adds on top of the rule. To turn the test

@@ -16,8 +16,9 @@ independent. Per session:
                 to the prompt cache once and read on every later API call of
                 the session; that input is converted into output-token
                 equivalents: line_tokens * (cache_write + cache_read * later
-                calls) / io_ratio. Compaction drops old reminders, which this
-                ignores, so the overhead is an upper bound.
+                calls) / io_ratio. Approximate: compaction drops old
+                reminders (less than this), an idle gap past the cache TTL
+                writes them again (more).
   cost/turn     output/turn + overhead/turn
 
 Net saving = median cost/turn of control - median cost/turn of treat, with a
@@ -32,11 +33,13 @@ move a median of a dozen. Below MIN_SESSIONS per arm the report says so.
 Defaults, from Anthropic's prompt-caching price table: output costs 5x input;
 a 1-hour cache write (Claude Code's TTL) 2x; a cache read 0.1x (0.05x on
 Opus 5.5 and Sonnet 5.5, so the default overstates the overhead there).
-Codex models have their own prices: pass --io-ratio and --cache-read.
+Codex models have their own prices and no cache-write premium: run
+`--agent codex` with --io-ratio, --cache-read and --cache-write 1, since the
+price flags apply to every assistant in the run.
 
 Usage:
   brevity-stats                      report, both assistants
-  brevity-stats --since 2026-12-08   sessions whose first prompt is that day or later
+  brevity-stats --since 2026-12-08   sessions whose first prompt is that day (UTC) or later
   brevity-stats --agent claude       one assistant
   brevity-stats --json               the same, machine-readable
   brevity-stats --write-cache        write the JSON to $XDG_STATE_HOME/brevity/stats.json,
@@ -49,7 +52,9 @@ The "hud" label is for Claude Code's status line:
   brev: −12% tokens         the cost of a turn with the reminder, against
                             without; the 95 % interval does not include 0
   brev: no effect           the interval includes 0: no difference shown
-A status line reads the file; it must not run this on every redraw.
+  brev: stats error         the last rebuild failed; stats.json has the error
+A status line must not compute anything on a redraw: --hud-line only reads
+caches and starts their rebuilds in the background.
 """
 import argparse
 import datetime as dt
@@ -57,6 +62,7 @@ import fcntl
 import json
 import os
 import random
+import re
 import statistics
 import subprocess
 import sys
@@ -71,6 +77,7 @@ MIN_SESSIONS = 10
 BOOT = 2000
 CACHE_TTL = 6 * 3600    # the full report, refreshed in the background
 SESSION_TTL = 60        # one session's cost per turn, for the status line
+SAFE_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")  # a session id fit for a file name or a glob
 
 
 # ---------------------------------------------------------------- the log
@@ -86,6 +93,8 @@ def read_log(path, since):
             sid, arm, ts = r["session_id"], r["arm"], r["ts"]
         except (ValueError, KeyError, TypeError):
             continue
+        if not all(isinstance(v, str) for v in (sid, arm, ts)):
+            continue
         s = sessions.setdefault(sid, {"arms": set(), "transcript": None, "first": ts})
         s["arms"].add(arm)
         s["transcript"] = r.get("transcript_path") or s["transcript"]
@@ -96,8 +105,10 @@ def read_log(path, since):
 
 
 def find_transcript(sid, logged):
-    if logged and Path(logged).is_file():
+    if isinstance(logged, str) and logged and Path(logged).is_file():
         return Path(logged)
+    if not SAFE_ID.fullmatch(sid):
+        return None  # "*" or "**" in an id would turn the globs below into wildcards
     for p in (HOME / ".claude/projects").glob(f"*/{sid}.jsonl"):
         return p
     for root in (HOME / ".codex/sessions", HOME / ".codex/archived_sessions"):
@@ -112,9 +123,11 @@ def lines(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             try:
-                yield json.loads(line)
+                r = json.loads(line)
             except ValueError:
                 continue
+            if isinstance(r, dict):
+                yield r
 
 
 def is_codex(path):
@@ -127,12 +140,19 @@ def is_prompt(r):
     """A user prompt in a Claude Code transcript, not a tool result or meta line."""
     if r.get("type") != "user" or r.get("isMeta") or r.get("isSidechain") or r.get("isCompactSummary"):
         return False
-    c = (r.get("message") or {}).get("content")
-    if isinstance(c, str):
-        return bool(c.strip())
+    m = r.get("message")
+    c = m.get("content") if isinstance(m, dict) else None
     if isinstance(c, list):
-        return bool(c) and not any(isinstance(i, dict) and i.get("type") == "tool_result" for i in c)
-    return False
+        if not c or any(isinstance(i, dict) and i.get("type") == "tool_result" for i in c):
+            return False
+        first = c[0].get("text", "") if isinstance(c[0], dict) else ""
+    elif isinstance(c, str):
+        first = c
+    else:
+        return False
+    # A background task's completion arrives as a user line; the hook never
+    # sees it, and the reader did not write it.
+    return bool(first.strip()) and not first.lstrip().startswith("<task-notification>")
 
 
 def turns_claude(path):
@@ -143,9 +163,12 @@ def turns_claude(path):
             cur = {}
             turns.append(cur)
         elif r.get("type") == "assistant" and not r.get("isSidechain") and cur is not None:
-            m = r.get("message") or {}
-            mid, out = m.get("id"), (m.get("usage") or {}).get("output_tokens")
-            if mid and isinstance(out, int):
+            m = r.get("message")
+            if not isinstance(m, dict):
+                continue
+            u = m.get("usage")
+            mid, out = m.get("id"), u.get("output_tokens") if isinstance(u, dict) else None
+            if isinstance(mid, str) and isinstance(out, int):
                 if mid not in cur and m.get("model"):
                     models[m["model"]] += 1
                 cur[mid] = max(cur.get(mid, 0), out)
@@ -155,15 +178,18 @@ def turns_claude(path):
 def turns_codex(path):
     order, out, calls, models, sid = [], defaultdict(int), defaultdict(int), Counter(), None
     for r in lines(path):
-        p = r.get("payload") or {}
+        p = r.get("payload")
+        if not isinstance(p, dict):
+            continue
         if r.get("type") == "session_meta":
             sid = p.get("id")
         if r.get("type") != "token_usage_record":
             continue
         if sid and p.get("thread_id") not in (None, sid):
             continue  # a subagent's thread
-        tid, o = p.get("turn_id"), (p.get("usage") or {}).get("output_tokens")
-        if tid is None or not isinstance(o, int):
+        u = p.get("usage")
+        tid, o = p.get("turn_id"), u.get("output_tokens") if isinstance(u, dict) else None
+        if not isinstance(tid, str) or not isinstance(o, int):
             continue
         if tid not in out:
             order.append(tid)
@@ -265,18 +291,24 @@ def signed(v):
 
 def hud_label(res):
     """A short label for Claude Code's status line; see the module docstring."""
-    s = res["agents"].get("claude")
+    if res.get("error"):
+        return "brev: stats error"
+    agents = res.get("agents")
+    s = agents.get("claude") if isinstance(agents, dict) else None
     c = s["control"]["sessions"] if s else 0
     t = s["treat"]["sessions"] if s else 0
-    if not s or not s["enough"] or s.get("ci95_pct") is None:
+    if not s or not s["enough"] or s.get("ci95") is None:
         # Progress towards MIN_SESSIONS in each group.
         done = min(c, MIN_SESSIONS) + min(t, MIN_SESSIONS)
         return f"brev: collecting {done}/{2 * MIN_SESSIONS}"
-    lo, hi = s["ci95_pct"]
+    lo, hi = s["ci95"]  # tokens, not the rounded percentages
     if lo <= 0 <= hi:
         return "brev: no effect"
     # Saving > 0 means a cheaper turn; the label shows the change of cost.
-    return f"brev: {signed(-s['net_saving_pct'])}% tokens"
+    base = s["control"]["cost_per_turn_median"]
+    pct = -100 * s["net_saving_per_turn"] / base if base else 0
+    shown = round(pct) if abs(pct) >= 1 else round(pct, 1) or (0.1 if pct > 0 else -0.1)
+    return f"brev: {signed(shown)}% tokens"
 
 
 def write_cache(res, path):
@@ -308,10 +340,13 @@ def session_row(sid, s, a):
 
 
 def compute(a):
-    skipped = Counter(both_arms=0, no_transcript=0, no_turns=0)
+    skipped = Counter(both_arms=0, no_transcript=0, no_turns=0, unreadable=0)
     rows = defaultdict(list)
     for sid, s in read_log(a.log, a.since).items():
-        r = session_row(sid, s, a)
+        try:
+            r = session_row(sid, s, a)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            r = "unreadable"  # one bad transcript must not lose the report
         if isinstance(r, str):
             skipped[r] += 1
         elif a.agent in ("all", r["agent"]):
@@ -327,6 +362,15 @@ def compute(a):
 
 
 # ---------------------------------------------------------------- status line
+#
+# --hud-line runs on every redraw, so it only reads two caches and, when one
+# is stale, starts its rebuild detached:
+#   stats.json        the full report               rebuilt after CACHE_TTL
+#   hud/<sid>.json    one session's turns, cost     rebuilt after SESSION_TTL
+# A ".refreshing" stamp next to each cache marks a rebuild in flight, so a
+# burst of redraws starts one process, not one each. The rebuild takes a
+# flock before any work and always writes its cache — the error too — so a
+# failing rebuild waits out its TTL instead of restarting on every redraw.
 
 def plural(n):
     return f"{n} turn" if n == 1 else f"{n} turns"
@@ -336,70 +380,110 @@ def kfmt(v):
     return f"{v / 1000:.1f}k" if v >= 1000 else str(round(v))
 
 
-def refresh_in_background(a, cache):
-    """Start `--write-cache` detached when the cache is missing or stale."""
+def age(path):
     try:
-        if time.time() - cache.stat().st_mtime < CACHE_TTL:
-            return
+        return time.time() - path.stat().st_mtime
+    except OSError:
+        return float("inf")
+
+
+def spawn_if_stale(cache, ttl, args):
+    """Start `brevity-stats <args>` detached unless the cache or a rebuild is fresh."""
+    stamp = cache.with_suffix(".refreshing")
+    if age(cache) < ttl or age(stamp) < ttl:
+        return
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        stamp.touch()
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve())] + args,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         pass
-    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--log", str(a.log),
-                      "--write-cache", str(cache)],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def this_session(a, sid, transcript):
-    """Cost per turn of the session the status line belongs to, at most once a minute."""
-    if not sid or "/" in sid:
-        return None, None
-    mem = a.log.parent / "hud" / f"{sid}.json"
-    try:
-        m = json.loads(mem.read_text())
-        if time.time() - m["at"] < SESSION_TTL:
-            return m["cost"], m["turns"]  # KeyError on a pre-0.4.2 cache: recompute
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
+def rebuild(path, build):
+    """Write build()'s result to path under a lock; the error, if it raised."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False  # another rebuild holds it
+        try:
+            res = build()
+        except Exception as e:  # noqa: BLE001 — recorded, so the status line backs off
+            res = {"error": f"{type(e).__name__}: {e}",
+                   "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+        write_cache(res, path)
+        try:
+            path.with_suffix(".refreshing").unlink()
+        except OSError:
+            pass
+    return True
+
+
+def session_numbers(a, sid, transcript):
+    """{"cost", "turns"} of one session; nulls when it is not in the log."""
     s = read_log(a.log, None).get(sid)
     if s is None:
-        return None, None
+        return {"cost": None, "turns": None}
     if transcript:
         s["transcript"] = transcript
-    if a.line_tokens is None:
-        a.line_tokens = line_tokens()
     r = session_row(sid, s, a)
-    cost, turns = (None, None) if isinstance(r, str) else (r["cost_per_turn"], r["turns"])
+    if isinstance(r, str):
+        return {"cost": None, "turns": None}
+    return {"cost": r["cost_per_turn"], "turns": r["turns"]}
+
+
+def read_json(path):
     try:
-        mem.parent.mkdir(parents=True, exist_ok=True)
-        mem.write_text(json.dumps({"at": time.time(), "cost": cost, "turns": turns}))
-    except OSError:
-        pass
-    return cost, turns
+        r = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return r if isinstance(r, dict) else {}
 
 
 def hud_line(a):
-    """The status-line line: the A/B result, then this session's cost per turn.
+    """The status-line line: turns, the A/B result, this session's cost per turn.
 
     Reads Claude Code's status-line JSON on stdin (session_id, transcript_path).
-    Prints nothing when there is no A/B log. Never runs the full report here.
+    Prints nothing when there is no A/B log. Computes nothing itself.
     """
     if not a.log.exists():
         return ""
     try:
         payload = json.load(sys.stdin)
     except ValueError:
-        payload = {}
-    cache = a.log.parent / "stats.json"
-    refresh_in_background(a, cache)
-    try:
-        res = json.loads(cache.read_text())
-    except (OSError, ValueError):
-        res = {"agents": {}}
+        payload = None
+    payload = payload if isinstance(payload, dict) else {}
+    sid, transcript = payload.get("session_id"), payload.get("transcript_path")
+    sid = sid if isinstance(sid, str) and SAFE_ID.fullmatch(sid) else None
+    transcript = transcript if isinstance(transcript, str) else None
+
+    state = a.log.parent
+    stats = state / "stats.json"
+    # The rebuilds price the reminder the same way this call was asked to.
+    common = ["--log", str(a.log), "--io-ratio", str(a.io_ratio),
+              "--cache-write", str(a.cache_write), "--cache-read", str(a.cache_read)]
+    if a.line_tokens is not None:
+        common += ["--line-tokens", str(a.line_tokens)]
+    spawn_if_stale(stats, CACHE_TTL, common + ["--write-cache", str(stats)])
+    res = read_json(stats)
     line = hud_label(res)
-    cost, turns = this_session(a, payload.get("session_id"), payload.get("transcript_path"))
-    if cost is None:
+    if sid is None:
         return line
-    s = res["agents"].get("claude") or {}
+    mem = state / "hud" / f"{sid}.json"
+    args = common + ["--session-cache", sid]
+    if transcript:
+        args += ["--transcript", transcript]
+    spawn_if_stale(mem, SESSION_TTL, args)
+    m = read_json(mem)
+    cost, turns = m.get("cost"), m.get("turns")
+    if not isinstance(cost, (int, float)) or not isinstance(turns, int):
+        return line  # not computed yet, or not in the log
+    agents = res.get("agents")
+    s = (agents.get("claude") if isinstance(agents, dict) else None) or {}
     base = (s.get("control") or {}).get("cost_per_turn_median") if s.get("enough") else None
     if base is None:
         return f"{plural(turns)} · {line} · this ses: {kfmt(cost)}/turn"
@@ -409,13 +493,15 @@ def hud_line(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--log", type=Path, default=STATE / "ab.jsonl")
-    ap.add_argument("--since", help="YYYY-MM-DD, by the session's first logged prompt")
+    ap.add_argument("--since", help="YYYY-MM-DD (UTC), by the session's first logged prompt")
     ap.add_argument("--agent", choices=["claude", "codex", "all"], default="all")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--write-cache", nargs="?", type=Path, const=STATE / "stats.json", default=None,
                     metavar="PATH", help="write the JSON there (default: %(const)s) and print nothing else")
     ap.add_argument("--hud-line", action="store_true",
                     help="print the status-line line; Claude Code's status-line JSON on stdin")
+    ap.add_argument("--session-cache", metavar="SESSION_ID", help=argparse.SUPPRESS)
+    ap.add_argument("--transcript", help=argparse.SUPPRESS)
     ap.add_argument("--line-tokens", type=int, default=None, help="tokens in the reminder line (default: chars / 4)")
     ap.add_argument("--io-ratio", type=float, default=5.0, help="output price / input price")
     ap.add_argument("--cache-write", type=float, default=2.0, help="cache write price / input price")
@@ -427,19 +513,24 @@ def main():
         if out:
             print(out)
         return
-    if a.line_tokens is None:
-        a.line_tokens = line_tokens()
-    if a.write_cache:
-        # One refresh at a time: a status line may start several.
-        a.write_cache.parent.mkdir(parents=True, exist_ok=True)
-        with open(a.write_cache.with_suffix(".lock"), "w") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                return
-            write_cache(compute(a), a.write_cache)
-        print(f"wrote {a.write_cache}")
+
+    def ready():
+        # After the lock: a rebuild that is not going to run spawns nothing.
+        if a.line_tokens is None:
+            a.line_tokens = line_tokens()
+
+    if a.session_cache:
+        sid = a.session_cache
+        if not SAFE_ID.fullmatch(sid):
+            sys.exit("brevity-stats: unsafe session id")
+        rebuild(a.log.parent / "hud" / f"{sid}.json",
+                lambda: {**(ready(), session_numbers(a, sid, a.transcript))[1], "at": time.time()})
         return
+    if a.write_cache:
+        if rebuild(a.write_cache, lambda: (ready(), compute(a))[1]):
+            print(f"wrote {a.write_cache}")
+        return
+    ready()
     res = compute(a)
     if a.json:
         json.dump(res, sys.stdout, indent=2)

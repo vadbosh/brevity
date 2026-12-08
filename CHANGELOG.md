@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.3 — 2026-12-08
+
+Fixes from a review of 0.2.0–0.4.2.
+
+- **The status line never computes on a redraw.** `--hud-line` parsed the
+  current transcript in the foreground once a minute: 2.24 s on a 110 MB
+  session, growing with it. The session's numbers are now rebuilt in the
+  background like `stats.json`; a new session shows them from the second
+  redraw.
+- **One rebuild at a time, and a failure backs off.** A `.refreshing` stamp
+  marks a rebuild in flight, the lock is taken before any work, and a failed
+  rebuild writes its error to the cache. Before, every redraw could start a
+  new process, and a rebuild that raised was restarted on every redraw.
+  The label shows `brev: stats error`.
+- **`brevity-nudge` no longer needs `HOME`.** Without `HOME` and
+  `XDG_STATE_HOME`, `--text` failed with `HOME: unbound variable`; now the
+  A/B test is skipped there.
+- **Prompts over 128 KiB are logged.** The hook passed the payload to jq in
+  argv; it now goes on stdin. Only a string `session_id` is logged.
+- **A background task's notification is not a turn.** Claude Code writes it as
+  a user line; it inflated `N turns` and lowered the cost per turn.
+- **Odd input does not crash the report or the status line**: a transcript
+  line that is not an object, an unreadable transcript (counted as
+  `unreadable`), a `session_id` with `*` or `/`, status-line JSON that is not
+  an object.
+- **`no effect` is decided on the interval in tokens**, not on percentages
+  rounded to whole numbers; an effect under 1% shows one decimal.
+- A session missing from the log is cached too, so `ab.jsonl` is not re-read on
+  every redraw.
+- Docs: Codex prices need `--agent codex` and `--cache-write 1`; `--since` is a
+  UTC date; the reminder's overhead is approximate, not an upper bound.
+
 ## 0.4.2 — 2026-12-08
 
 - **The status line starts with the number of turns** in the current session,
@@ -21,7 +53,6 @@
   cost per turn next to a typical one without the reminder.
 - `--write-cache` takes a lock, so several status lines start one rebuild.
 - README: the status-line list had a sentence glued to its last item.
-
 - **README: which sessions count.** A session is counted only when its
   transcript has at least one answered prompt, so the A/B counter grows
   slower than the number of sessions started.
