@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0 — 2026-12-08
+
+- **An A/B test in your own sessions.** `brevity-nudge` now prints nothing in
+  20% of sessions, chosen by a hash of `session_id`, and logs each prompt to
+  `~/.local/state/brevity/ab.jsonl` (session, group, transcript path; no
+  prompt text). `bin/brevity-stats` reads the Claude Code and Codex
+  transcripts and reports the net saving per turn with a 95% interval: output
+  tokens minus the price of the reminder, which stays in the context and is
+  read from the cache on every later call. `BREVITY_AB=off` turns the test
+  off. `--text` never takes part, so the benchmarks and Opencode are
+  unchanged.
+- **The reminder text did not change**: the benchmark arms still hash to
+  `6b6b690ce2ec`, so the 0.1.0 measurements still apply.
+
 ## 0.1.0 — 2026-12-07
 
 First release. brevity was a part of the author's configuration repository
@@ -15,5 +29,14 @@ and is now a repository with its own installer.
 - **Two benchmarks.** `bin/brevity-eval` asks 10 questions with no tools.
   `bin/brevity-eval-agentic` runs 5 tool tasks in a throwaway git repository.
   With `--narrate`, the tasks ask for progress updates.
+- **Measured** on `claude-opus-5-5`, arms `6b6b690ce2ec`.
+  `brevity-eval --runs 3` (n=30): output tokens −50% against no instruction
+  (median, stdev 10%), +4% against `Answer concisely.` (stdev 16%); closing
+  offers 0 of 30, against 11 and 4. `brevity-eval-agentic --narrate --runs 2`
+  (n=10): solved 10 of 10 in every arm; output tokens −8% against no
+  instruction, +14% against `Answer concisely.`; text per tool call −38% and
+  +7% (n=6); proof in the report 6 of 6, against 3 and 3. The silent
+  `brevity-eval-agentic` run was made on an earlier rule text
+  (`0013c7ae72b2`) and is not counted.
 - **The installer appends its Codex hook.** No existing hook in
   `~/.codex/hooks.json` moves, so none of them loses its trust.

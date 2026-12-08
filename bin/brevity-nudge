@@ -11,17 +11,51 @@
 #                       the line into the system prompt of every request
 #   bin/brevity-eval    runs this too, so the benchmark measures the shipped text
 #
+# A/B test. In hook mode, 20 % of sessions are the control arm: the hook prints
+# nothing for them, for the whole session. The arm is a hash of session_id, so
+# it never changes within a session. Each prompt with a session_id is logged
+# to $XDG_STATE_HOME/brevity/ab.jsonl (session, arm, transcript path), and
+# bin/brevity-stats compares the arms from the transcripts. The test measures
+# the reminder only: rules/brevity.md is loaded in both arms.
+# BREVITY_AB=off turns the test off: every session gets the line, nothing is
+# logged. --text (Opencode, the benchmarks) is never part of the test.
+#
 # Copied to ~/.local/bin and wired by install.sh (lib/wire.py).
 set -euo pipefail
 
 LINE='Brevity (rules/brevity.md): answer concisely, answer first; no preamble, closing recap or closing offer; do not retell tool output; one line per phase of a tool run; never cut a negation, number, path, command, error string or warning; proof output and sections other rules require stay; a reader who asks for more detail or progress updates, or did not follow, gets it.'
-
-# The hook payload on stdin is not needed; drain it so the writer never blocks.
-[ -t 0 ] || cat >/dev/null
+CONTROL_PCT=20
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/brevity/ab.jsonl"
 
 if [ "${1:-}" = "--text" ]; then
+  # The payload on stdin is not needed; drain it so the writer never blocks.
+  [ -t 0 ] || cat >/dev/null
   printf '%s\n' "$LINE"
-else
-  # jq escapes the line, so a quote or backslash in it cannot break the JSON.
-  jq -cn --arg c "$LINE" '{hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: $c}}'
+  exit 0
 fi
+
+payload=''
+[ -t 0 ] || payload="$(cat)"
+
+# The A/B test must never break the hook: any failure below leaves arm=treat.
+arm=treat
+sid=''
+if [ "${BREVITY_AB:-on}" != off ] && [ -n "$payload" ]; then
+  sid="$(jq -r '.session_id // empty' <<<"$payload" 2>/dev/null || true)"
+fi
+if [ -n "$sid" ]; then
+  # sha256sum on Linux, shasum on macOS.
+  h="$( { printf '%s' "$sid" | sha256sum 2>/dev/null || printf '%s' "$sid" | shasum -a 256; } | cut -c1-8 || true)"
+  if [[ "$h" =~ ^[0-9a-f]{8}$ ]] && [ $((16#$h % 100)) -lt "$CONTROL_PCT" ]; then arm=control; fi
+  {
+    mkdir -p "$(dirname "$LOG")" &&
+      jq -cn --arg s "$sid" --arg a "$arm" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --argjson p "$payload" \
+        '{ts: $ts, session_id: $s, arm: $a, transcript_path: ($p.transcript_path // null)}' >>"$LOG"
+  } 2>/dev/null || true
+fi
+
+[ "$arm" = control ] && exit 0
+
+# jq escapes the line, so a quote or backslash in it cannot break the JSON.
+jq -cn --arg c "$LINE" '{hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: $c}}'

@@ -4,8 +4,8 @@
 #   ./uninstall.sh              unwire and remove from every assistant found
 #   ./uninstall.sh --dry-run    print what would happen, change nothing
 #
-# Benchmark results (~/.local/state/brevity-eval/) are kept. Delete them by
-# hand if you mean to.
+# Benchmark results (~/.local/state/brevity-eval/) and the A/B log
+# (~/.local/state/brevity/ab.jsonl) are kept. Delete them by hand if you mean to.
 #
 # Codex: removing the hook entry shifts every later UserPromptSubmit entry in
 # ~/.codex/hooks.json, and Codex skips a shifted hook until it is trusted again
@@ -46,3 +46,4 @@ done
 say "── commands ──"
 remove_file "$BIN_DIR/brevity-nudge"
 say "Benchmark results stay: ${XDG_STATE_HOME:-$HOME/.local/state}/brevity-eval/"
+say "The A/B log stays: ${XDG_STATE_HOME:-$HOME/.local/state}/brevity/ab.jsonl"

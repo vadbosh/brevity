@@ -96,6 +96,64 @@ check "JSON parses, event is UserPromptSubmit" \
       '[ "$("$SRC/bin/brevity-nudge" </dev/null | jq -r .hookSpecificOutput.hookEventName)" = UserPromptSubmit ]'
 check "--text prints the bare line" '"$SRC/bin/brevity-nudge" --text </dev/null | grep -q "^Brevity (rules/brevity.md):"'
 
+echo "── brevity-nudge: A/B test ──"
+S="$TMP/state"
+nudge() { XDG_STATE_HOME="$S" "$SRC/bin/brevity-nudge" "$@"; }
+ctrl=0
+for i in $(seq 1 200); do
+    [ -z "$(printf '{"session_id":"s-%d","transcript_path":"/t/%d.jsonl"}' "$i" "$i" | nudge)" ] && ctrl=$((ctrl + 1))
+done
+check "about 20 % of 200 sessions are control ($ctrl)" '[ "$ctrl" -ge 25 ] && [ "$ctrl" -le 55 ]'
+check "one log line per prompt" '[ "$(wc -l < "$S/brevity/ab.jsonl")" -eq 200 ]'
+check "log line has session, arm, transcript" \
+      '[ "$(head -1 "$S/brevity/ab.jsonl" | jq -r "[.session_id, .arm, .transcript_path] | join(\" \")")" = "s-1 treat /t/1.jsonl" ]'
+cid="$(jq -r 'select(.arm == "control") | .session_id' "$S/brevity/ab.jsonl" | head -1)"
+check "a control session stays control" '[ -z "$(printf "{\"session_id\":\"%s\"}" "$cid" | nudge)" ]'
+check "BREVITY_AB=off: control session gets the line" \
+      'printf "{\"session_id\":\"%s\"}" "$cid" | BREVITY_AB=off nudge | jq -e .hookSpecificOutput.additionalContext >/dev/null'
+check "BREVITY_AB=off: nothing logged" '[ "$(wc -l < "$S/brevity/ab.jsonl")" -eq 201 ]'
+check "payload that is not JSON: the line, no failure" 'echo "not json" | nudge | jq -e .hookSpecificOutput >/dev/null'
+check "--text is never control" '[ -n "$(printf "{\"session_id\":\"%s\"}" "$cid" | nudge --text)" ]'
+
+echo "── brevity-stats ──"
+# Known numbers. Claude treat session T1: turn 1 = message a (100, written
+# twice, as Claude Code does), turn 2 = b (50) + c (30); a tool result and a
+# sidechain message do not count. Claude control session C1: one turn of 300.
+# Codex control session X1, found by its file name: one turn, two calls, 100.
+mkdir -p "$TMP/tr" "$H/.codex/sessions/2026/12/08"
+a() { printf '{"type":"assistant","message":{"id":"%s","model":"m","usage":{"output_tokens":%d}}%s}\n' "$1" "$2" "${3:-}"; }
+u='{"type":"user","message":{"content":"question"}}'
+{ echo "$u"; a a 100; a a 100; echo '{"type":"user","message":{"content":[{"type":"tool_result"}]}}'
+  echo "$u"; a b 50; a c 30; a z 999 ',"isSidechain":true'; } > "$TMP/tr/T1.jsonl"
+{ echo "$u"; a d 300; } > "$TMP/tr/C1.jsonl"
+X="$H/.codex/sessions/2026/12/08/rollout-2026-12-08T00-00-00-X1.jsonl"
+{ echo '{"type":"session_meta","payload":{"id":"X1"}}'
+  echo '{"type":"token_usage_record","payload":{"thread_id":"X1","turn_id":"t1","usage":{"output_tokens":40}}}'
+  echo '{"type":"token_usage_record","payload":{"thread_id":"X1","turn_id":"t1","usage":{"output_tokens":60}}}'
+  echo '{"type":"token_usage_record","payload":{"thread_id":"SUB","turn_id":"t9","usage":{"output_tokens":7}}}'; } > "$X"
+{ printf '{"ts":"2026-12-08T00:00:00Z","session_id":"T1","arm":"treat","transcript_path":"%s"}\n' "$TMP/tr/T1.jsonl"
+  printf '{"ts":"2026-12-08T00:00:00Z","session_id":"C1","arm":"control","transcript_path":"%s"}\n' "$TMP/tr/C1.jsonl"
+  echo '{"ts":"2026-12-08T00:00:00Z","session_id":"X1","arm":"control","transcript_path":null}'
+  echo '{"ts":"2026-12-07T00:00:00Z","session_id":"M1","arm":"treat"}'
+  echo '{"ts":"2026-12-07T00:00:01Z","session_id":"M1","arm":"control"}'
+  echo 'garbage'; } > "$TMP/ab.jsonl"
+stats() { HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab.jsonl" --line-tokens 10 "$@"; }
+stats --json > "$TMP/stats.json"; rc=$?
+check "stats exits 0" '[ "$rc" -eq 0 ]'
+sj() { jq -r "$1" "$TMP/stats.json"; }
+# Overhead of T1: 10 * (2 + 0.1 * 2) / 5 + 10 * (2 + 0.1 * 1) / 5 = 8.6 over 2 turns.
+check "claude treat: output/turn 90"    '[ "$(sj .agents.claude.treat.output_per_turn_median)" = 90 ]'
+check "claude treat: overhead/turn 4.3" '[ "$(sj .agents.claude.treat.overhead_per_turn_median)" = 4.3 ]'
+check "claude treat: 2 turns"           '[ "$(sj .agents.claude.treat.turns)" = 2 ]'
+check "claude control: cost/turn 300"   '[ "$(sj .agents.claude.control.cost_per_turn_median)" = 300 ]'
+check "claude net saving 206"           '[ "$(sj .agents.claude.net_saving_per_turn)" = 206 ]'
+check "codex found by file name, subagent dropped" '[ "$(sj .agents.codex.control.output_per_turn_median)" = 100 ]'
+check "session with both arms skipped"  '[ "$(sj .skipped.both_arms)" = 1 ]'
+check "few sessions: not enough"        '[ "$(sj .agents.claude.enough)" = false ]'
+stats --since 2026-12-09 --json > "$TMP/stats.json"
+check "--since filters sessions out"    '[ "$(sj ".agents | length")" = 0 ]'
+check "text report names the arms"     'stats | grep -q "net saving: 206 tokens/turn"'
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

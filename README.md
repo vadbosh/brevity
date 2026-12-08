@@ -95,11 +95,12 @@ until you trust them again with `/hooks`.
 
 ```bash
 ./release.sh check
-codex exec --skip-git-repo-check 'Answer only yes or no: did a hook add a reminder about brevity to this turn?'
+BREVITY_AB=off codex exec --skip-git-repo-check 'Answer only yes or no: did a hook add a reminder about brevity to this turn?'
 ```
 
 It works when `release.sh` prints `everything agrees on <version>` and Codex
-answers `Yes`.
+answers `Yes`. `BREVITY_AB=off` keeps this session out of the A/B test:
+without it, one session in five gets no reminder and Codex answers `No`.
 
 ## Measure it yourself
 
@@ -117,6 +118,37 @@ bin/brevity-eval-agentic --narrate --runs 2  # the same, the tasks ask for progr
 `~/.local/state/brevity-eval/`. A change to the rule or to the reminder line
 ships with a fresh measurement.
 
+## Savings in your own sessions
+
+The benchmarks run short tasks. To see what the reminder saves in your own
+work, the hook runs an A/B test: in 20% of sessions it prints nothing. The
+group is chosen by a hash of the session id, so a session stays in one group
+from its first prompt to its last. Each prompt is logged to
+`~/.local/state/brevity/ab.jsonl`: the session id, the group and the
+transcript path. The prompt text is not logged.
+
+```bash
+bin/brevity-stats                     # Claude Code and Codex, every logged session
+bin/brevity-stats --since 2026-12-08  # sessions started on that day or later
+bin/brevity-stats --json
+```
+
+`brevity-stats` reads the token counts from the transcripts in
+`~/.claude/projects/` and `~/.codex/sessions/`. For each session it computes
+the cost of one turn: the output tokens plus the price of the reminder itself.
+The reminder stays in the context, so every later API call reads it again from
+the cache. The report counts that input as output tokens at Anthropic prices.
+Output costs 5 times input, a cache write 2 times, a cache read 0.1 times. For
+Codex models, pass `--io-ratio` and `--cache-read`.
+
+The result is the net saving per turn with a 95% confidence interval. When a
+group has fewer than 10 sessions, the report says there is not enough data.
+
+The test does not measure the rule file. Both groups load `rules/brevity.md`,
+so the result is what the reminder adds on top of the rule. To turn the test
+off, start the assistant with `BREVITY_AB=off` in its environment: every
+session then gets the reminder, and nothing is logged.
+
 ## Files
 
 ```
@@ -125,9 +157,10 @@ bin/brevity-nudge                  the reminder line, as hook JSON or --text
 plugins/opencode/brevity-nudge.ts  the reminder for Opencode
 bin/brevity-eval                   benchmark: questions, no tools
 bin/brevity-eval-agentic           benchmark: tool tasks in a throwaway repository
+bin/brevity-stats                  the A/B test report, from your own transcripts
 lib/wire.py                        writes the hook and rule entries into each config
 install.sh  uninstall.sh  release.sh
-tests/test_install.sh              install, re-install, uninstall in a temporary HOME
+tests/test_install.sh              install, re-install, uninstall, the A/B hook and brevity-stats, in a temporary HOME
 ```
 
 ## Tests
@@ -143,7 +176,8 @@ bash tests/test_install.sh
 ./uninstall.sh
 ```
 
-Benchmark results in `~/.local/state/brevity-eval/` stay. In Codex, run
+Benchmark results in `~/.local/state/brevity-eval/` and the A/B log
+`~/.local/state/brevity/ab.jsonl` stay. In Codex, run
 `/hooks` afterwards: removing the entry shifts the hooks after it.
 
 ## License

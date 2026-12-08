@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""brevity-stats: what the brevity-nudge reminder saves in real sessions.
+
+brevity-nudge runs an A/B test: 20 % of sessions (by a hash of session_id) get
+no reminder, and every prompt is logged to $XDG_STATE_HOME/brevity/ab.jsonl
+with its arm and transcript path. This reads that log, opens each session's
+transcript and compares the arms.
+
+The unit is the session, not the turn: turns of one session are not
+independent. Per session:
+
+  output/turn   output tokens per user prompt, from the transcript's usage
+                (Claude Code: assistant messages, deduplicated by message id,
+                subagents excluded; Codex: token_usage_record per turn_id)
+  overhead/turn the reminder's own price, treat arm only. The line is written
+                to the prompt cache once and read on every later API call of
+                the session; that input is converted into output-token
+                equivalents: line_tokens * (cache_write + cache_read * later
+                calls) / io_ratio. Compaction drops old reminders, which this
+                ignores, so the overhead is an upper bound.
+  cost/turn     output/turn + overhead/turn
+
+Net saving = median cost/turn of control - median cost/turn of treat, with a
+95 % bootstrap interval over sessions. Claude Code and Codex are reported
+apart: their tokenizers and prices differ.
+
+What it does not measure: the rule file. rules/brevity.md is loaded in both
+arms, so this is the effect of the per-prompt reminder on top of the rule.
+The task mix is the same in both arms only on average; a few heavy sessions
+move a median of a dozen. Below MIN_SESSIONS per arm the report says so.
+
+Defaults, from Anthropic's prompt-caching price table: output costs 5x input;
+a 1-hour cache write (Claude Code's TTL) 2x; a cache read 0.1x (0.05x on
+Opus 5.5 and Sonnet 5.5, so the default overstates the overhead there).
+Codex models have their own prices: pass --io-ratio and --cache-read.
+
+Usage:
+  brevity-stats                      report, both assistants
+  brevity-stats --since 2026-12-08   sessions whose first prompt is that day or later
+  brevity-stats --agent claude       one assistant
+  brevity-stats --json               the same, machine-readable
+"""
+import argparse
+import json
+import os
+import random
+import statistics
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "brevity"
+NUDGE = Path(__file__).resolve().parent / "brevity-nudge"
+MIN_SESSIONS = 10
+BOOT = 2000
+
+
+# ---------------------------------------------------------------- the log
+
+def read_log(path, since):
+    """session_id -> {arms, transcript, first}. Unparseable lines are skipped."""
+    sessions = {}
+    if not path.exists():
+        return sessions
+    for line in path.read_text().splitlines():
+        try:
+            r = json.loads(line)
+            sid, arm, ts = r["session_id"], r["arm"], r["ts"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        s = sessions.setdefault(sid, {"arms": set(), "transcript": None, "first": ts})
+        s["arms"].add(arm)
+        s["transcript"] = r.get("transcript_path") or s["transcript"]
+        s["first"] = min(s["first"], ts)
+    if since:
+        sessions = {k: v for k, v in sessions.items() if v["first"][:10] >= since}
+    return sessions
+
+
+def find_transcript(sid, logged):
+    if logged and Path(logged).is_file():
+        return Path(logged)
+    for p in (HOME / ".claude/projects").glob(f"*/{sid}.jsonl"):
+        return p
+    for root in (HOME / ".codex/sessions", HOME / ".codex/archived_sessions"):
+        for p in root.glob(f"**/rollout-*{sid}.jsonl"):
+            return p
+    return None
+
+
+# ---------------------------------------------------------------- transcripts
+
+def lines(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                yield json.loads(line)
+            except ValueError:
+                continue
+
+
+def is_codex(path):
+    for r in lines(path):
+        return r.get("type") == "session_meta"
+    return False
+
+
+def is_prompt(r):
+    """A user prompt in a Claude Code transcript, not a tool result or meta line."""
+    if r.get("type") != "user" or r.get("isMeta") or r.get("isSidechain") or r.get("isCompactSummary"):
+        return False
+    c = (r.get("message") or {}).get("content")
+    if isinstance(c, str):
+        return bool(c.strip())
+    if isinstance(c, list):
+        return bool(c) and not any(isinstance(i, dict) and i.get("type") == "tool_result" for i in c)
+    return False
+
+
+def turns_claude(path):
+    """[(output_tokens, api_calls)] per prompt, and the commonest model."""
+    turns, cur, models = [], None, Counter()
+    for r in lines(path):
+        if is_prompt(r):
+            cur = {}
+            turns.append(cur)
+        elif r.get("type") == "assistant" and not r.get("isSidechain") and cur is not None:
+            m = r.get("message") or {}
+            mid, out = m.get("id"), (m.get("usage") or {}).get("output_tokens")
+            if mid and isinstance(out, int):
+                if mid not in cur and m.get("model"):
+                    models[m["model"]] += 1
+                cur[mid] = max(cur.get(mid, 0), out)
+    return [(sum(t.values()), len(t)) for t in turns if t], models
+
+
+def turns_codex(path):
+    order, out, calls, models, sid = [], defaultdict(int), defaultdict(int), Counter(), None
+    for r in lines(path):
+        p = r.get("payload") or {}
+        if r.get("type") == "session_meta":
+            sid = p.get("id")
+        if r.get("type") != "token_usage_record":
+            continue
+        if sid and p.get("thread_id") not in (None, sid):
+            continue  # a subagent's thread
+        tid, o = p.get("turn_id"), (p.get("usage") or {}).get("output_tokens")
+        if tid is None or not isinstance(o, int):
+            continue
+        if tid not in out:
+            order.append(tid)
+        out[tid] += o
+        calls[tid] += 1
+        if p.get("model"):
+            models[p["model"]] += 1
+    return [(out[t], calls[t]) for t in order], models
+
+
+# ---------------------------------------------------------------- numbers
+
+def overhead(turns, a):
+    """The reminder's cost over a treat session, in output-token equivalents."""
+    total, later = 0.0, sum(c for _, c in turns)
+    for _, c in turns:
+        total += a.line_tokens * (a.cache_write + a.cache_read * max(later - 1, 0)) / a.io_ratio
+        later -= c
+    return total
+
+
+def boot_ci(ctrl, treat, rng):
+    diffs = sorted(
+        statistics.median(rng.choices(ctrl, k=len(ctrl))) - statistics.median(rng.choices(treat, k=len(treat)))
+        for _ in range(BOOT))
+    return diffs[int(BOOT * 0.025)], diffs[int(BOOT * 0.975) - 1]
+
+
+def summarise(rows, a):
+    """rows: one dict per session of one agent."""
+    out = {}
+    for arm in ("control", "treat"):
+        rs = [r for r in rows if r["arm"] == arm]
+        out[arm] = {
+            "sessions": len(rs),
+            "turns": sum(r["turns"] for r in rs),
+            "output_per_turn_median": round(statistics.median([r["output_per_turn"] for r in rs])) if rs else None,
+            "overhead_per_turn_median": round(statistics.median([r["overhead_per_turn"] for r in rs]), 1) if rs else None,
+            "cost_per_turn_median": round(statistics.median([r["cost_per_turn"] for r in rs])) if rs else None,
+        }
+    c = [r["cost_per_turn"] for r in rows if r["arm"] == "control"]
+    t = [r["cost_per_turn"] for r in rows if r["arm"] == "treat"]
+    if c and t:
+        net = statistics.median(c) - statistics.median(t)
+        lo, hi = boot_ci(c, t, random.Random(0))
+        base = statistics.median(c)
+        out["net_saving_per_turn"] = round(net)
+        out["net_saving_pct"] = round(100 * net / base) if base else None
+        out["ci95"] = [round(lo), round(hi)]
+        out["ci95_pct"] = [round(100 * lo / base), round(100 * hi / base)] if base else None
+    out["enough"] = len(c) >= MIN_SESSIONS and len(t) >= MIN_SESSIONS
+    return out
+
+
+def line_tokens():
+    try:
+        text = subprocess.run([str(NUDGE), "--text"], input="", capture_output=True,
+                              text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return 95
+    return max(1, round(len(text) / 4))
+
+
+# ---------------------------------------------------------------- report
+
+def report(res, a):
+    print(f"brevity-stats — {a.log}")
+    print(f"assumed: reminder ≈ {a.line_tokens} tokens, output = {a.io_ratio}x input, "
+          f"cache write {a.cache_write}x, cache read {a.cache_read}x")
+    sk = res["skipped"]
+    if any(sk.values()):
+        print("skipped: " + ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in sk.items() if v))
+    if not res["agents"]:
+        print("\nno sessions in the log yet")
+        return
+    for agent, s in res["agents"].items():
+        print(f"\n{agent}")
+        print(f"  {'arm':8} {'sessions':>8} {'turns':>6} {'output/turn':>12} {'overhead/turn':>14} {'cost/turn':>10}")
+        for arm in ("control", "treat"):
+            x = s[arm]
+            print(f"  {arm:8} {x['sessions']:>8} {x['turns']:>6} {fmt(x['output_per_turn_median']):>12} "
+                  f"{fmt(x['overhead_per_turn_median']):>14} {fmt(x['cost_per_turn_median']):>10}")
+        if "net_saving_per_turn" in s:
+            print(f"  net saving: {s['net_saving_per_turn']} tokens/turn ({s['net_saving_pct']} %), "
+                  f"95 % CI {s['ci95'][0]}..{s['ci95'][1]} ({s['ci95_pct'][0]}..{s['ci95_pct'][1]} %)")
+        else:
+            print("  net saving: needs sessions in both arms")
+        if not s["enough"]:
+            print(f"  not enough data: fewer than {MIN_SESSIONS} sessions in an arm — no conclusion yet")
+
+
+def fmt(v):
+    return "—" if v is None else str(v)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--log", type=Path, default=STATE / "ab.jsonl")
+    ap.add_argument("--since", help="YYYY-MM-DD, by the session's first logged prompt")
+    ap.add_argument("--agent", choices=["claude", "codex", "all"], default="all")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--line-tokens", type=int, default=None, help="tokens in the reminder line (default: chars / 4)")
+    ap.add_argument("--io-ratio", type=float, default=5.0, help="output price / input price")
+    ap.add_argument("--cache-write", type=float, default=2.0, help="cache write price / input price")
+    ap.add_argument("--cache-read", type=float, default=0.1, help="cache read price / input price")
+    a = ap.parse_args()
+    if a.line_tokens is None:
+        a.line_tokens = line_tokens()
+
+    skipped = Counter(both_arms=0, no_transcript=0, no_turns=0)
+    rows = defaultdict(list)
+    for sid, s in read_log(a.log, a.since).items():
+        if len(s["arms"]) != 1:
+            skipped["both_arms"] += 1
+            continue
+        path = find_transcript(sid, s["transcript"])
+        if path is None:
+            skipped["no_transcript"] += 1
+            continue
+        agent = "codex" if is_codex(path) else "claude"
+        if a.agent not in ("all", agent):
+            continue
+        turns, models = (turns_codex if agent == "codex" else turns_claude)(path)
+        if not turns:
+            skipped["no_turns"] += 1
+            continue
+        arm = next(iter(s["arms"]))
+        n = len(turns)
+        oh = overhead(turns, a) if arm == "treat" else 0.0
+        opt = sum(o for o, _ in turns) / n
+        rows[agent].append({"session_id": sid, "arm": arm, "turns": n,
+                            "model": models.most_common(1)[0][0] if models else None,
+                            "output_per_turn": opt, "overhead_per_turn": oh / n,
+                            "cost_per_turn": opt + oh / n})
+
+    res = {"log": str(a.log), "since": a.since,
+           "assumptions": {"line_tokens": a.line_tokens, "io_ratio": a.io_ratio,
+                           "cache_write": a.cache_write, "cache_read": a.cache_read},
+           "skipped": dict(skipped),
+           "agents": {ag: summarise(rs, a) for ag, rs in sorted(rows.items())}}
+    if a.json:
+        json.dump(res, sys.stdout, indent=2)
+        print()
+    else:
+        report(res, a)
+
+
+if __name__ == "__main__":
+    main()
