@@ -151,7 +151,7 @@ For the Claude Code status line, `brevity-stats --hud-line` prints one line.
 It reads the status-line JSON on stdin:
 
 ```
-brev: −12% tokens · this ses: 6.2k/turn, without rem: 5.6k
+29 turns · brev: −12% tokens · this ses: 6.2k/turn, without rem: 5.6k
 ```
 
 - `brev: −12% tokens` — with the reminder, one turn costs 12% fewer tokens
@@ -159,6 +159,8 @@ brev: −12% tokens · this ses: 6.2k/turn, without rem: 5.6k
   `brev: no effect` means the 95% interval includes 0: no difference is
   shown. `brev: collecting 7/20` means the data is short: 10 sessions are
   needed in each group.
+- `29 turns` — turns in the current session so far: your prompts with an
+  answer.
 - `this ses: 6.2k/turn` — what one turn of the current session costs.
 - `without rem: 5.6k` — what one turn costs in a typical session without
   the reminder. It is a reference, not a saving: the two differ mostly by the

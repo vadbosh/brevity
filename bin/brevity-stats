@@ -328,6 +328,10 @@ def compute(a):
 
 # ---------------------------------------------------------------- status line
 
+def plural(n):
+    return f"{n} turn" if n == 1 else f"{n} turns"
+
+
 def kfmt(v):
     return f"{v / 1000:.1f}k" if v >= 1000 else str(round(v))
 
@@ -348,29 +352,29 @@ def refresh_in_background(a, cache):
 def this_session(a, sid, transcript):
     """Cost per turn of the session the status line belongs to, at most once a minute."""
     if not sid or "/" in sid:
-        return None
+        return None, None
     mem = a.log.parent / "hud" / f"{sid}.json"
     try:
         m = json.loads(mem.read_text())
         if time.time() - m["at"] < SESSION_TTL:
-            return m["cost"]
+            return m["cost"], m["turns"]  # KeyError on a pre-0.4.2 cache: recompute
     except (OSError, ValueError, KeyError, TypeError):
         pass
     s = read_log(a.log, None).get(sid)
     if s is None:
-        return None
+        return None, None
     if transcript:
         s["transcript"] = transcript
     if a.line_tokens is None:
         a.line_tokens = line_tokens()
     r = session_row(sid, s, a)
-    cost = None if isinstance(r, str) else r["cost_per_turn"]
+    cost, turns = (None, None) if isinstance(r, str) else (r["cost_per_turn"], r["turns"])
     try:
         mem.parent.mkdir(parents=True, exist_ok=True)
-        mem.write_text(json.dumps({"at": time.time(), "cost": cost}))
+        mem.write_text(json.dumps({"at": time.time(), "cost": cost, "turns": turns}))
     except OSError:
         pass
-    return cost
+    return cost, turns
 
 
 def hud_line(a):
@@ -392,14 +396,14 @@ def hud_line(a):
     except (OSError, ValueError):
         res = {"agents": {}}
     line = hud_label(res)
-    cost = this_session(a, payload.get("session_id"), payload.get("transcript_path"))
+    cost, turns = this_session(a, payload.get("session_id"), payload.get("transcript_path"))
     if cost is None:
         return line
     s = res["agents"].get("claude") or {}
     base = (s.get("control") or {}).get("cost_per_turn_median") if s.get("enough") else None
     if base is None:
-        return f"{line} · this ses: {kfmt(cost)}/turn"
-    return f"{line} · this ses: {kfmt(cost)}/turn, without rem: {kfmt(base)}"
+        return f"{plural(turns)} · {line} · this ses: {kfmt(cost)}/turn"
+    return f"{plural(turns)} · {line} · this ses: {kfmt(cost)}/turn, without rem: {kfmt(base)}"
 
 
 def main():

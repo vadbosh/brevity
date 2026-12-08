@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2 — 2026-12-08
+
+- **The status line starts with the number of turns** in the current session,
+  as the reader asked: `29 turns · brev: collecting 1/20 · this ses: 6.2k/turn`.
+
 ## 0.4.1 — 2026-12-08
 
 - **A shorter status line**, as the reader asked:

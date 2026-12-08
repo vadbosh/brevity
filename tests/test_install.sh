@@ -184,13 +184,13 @@ printf '{"ts":"2026-12-08T00:00:00Z","session_id":"T1","arm":"treat","transcript
 printf '{"agents":{"claude":{"enough":false,"control":{"sessions":0},"treat":{"sessions":1}}}}\n' > "$hs/stats.json"
 # T1: 90 output + 4.3 reminder a turn.
 check "collecting: the count and this session" \
-      '[ "$(hud T1)" = "brev: collecting 1/20 · this ses: 94/turn" ]'
+      '[ "$(hud T1)" = "2 turns · brev: collecting 1/20 · this ses: 94/turn" ]'
 check "a session not in the log: the count only" '[ "$(hud NOPE)" = "brev: collecting 1/20" ]'
 printf '{"agents":{"claude":{"enough":true,"ci95_pct":[-80,-60],"net_saving_pct":-70,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
 check "enough data: result, this session, the reference" \
-      '[ "$(hud T1)" = "brev: +70% tokens · this ses: 94/turn, without rem: 5.6k" ]'
+      '[ "$(hud T1)" = "2 turns · brev: +70% tokens · this ses: 94/turn, without rem: 5.6k" ]'
 a d 5000 >> "$TMP/tr/T1.jsonl"
-check "this session is cached for a minute" '[ "$(hud T1)" = "brev: +70% tokens · this ses: 94/turn, without rem: 5.6k" ]'
+check "this session is cached for a minute" '[ "$(hud T1)" = "2 turns · brev: +70% tokens · this ses: 94/turn, without rem: 5.6k" ]'
 check "a fresh cache is not refreshed" '[ "$(jq -r .agents.claude.control.cost_per_turn_median "$hs/stats.json")" = 5600 ]'
 touch -d '7 hours ago' "$hs/stats.json"
 hud T1 >/dev/null
