@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **README: which sessions count.** A session is counted only when its
+  transcript has at least one answered prompt, so the A/B counter grows
+  slower than the number of sessions started.
+
 ## 0.3.1 — 2026-12-08
 
 - **The status-line label says what it means.** `brev A/B 3/14` and

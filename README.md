@@ -143,6 +143,9 @@ Codex models, pass `--io-ratio` and `--cache-read`.
 
 The result is the net saving per turn with a 95% confidence interval. When a
 group has fewer than 10 sessions, the report says there is not enough data.
+A session counts only when its transcript has at least one answered prompt.
+A session closed before the first answer is not counted, so the count grows
+slower than the number of sessions started.
 
 For a status line, `brevity-stats --write-cache` writes the same JSON to
 `~/.local/state/brevity/stats.json`. Its `hud` field is a short label:
