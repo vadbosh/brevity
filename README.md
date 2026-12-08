@@ -147,7 +147,9 @@ The result is the net saving per turn with a 95% confidence interval. When a
 group has fewer than 10 sessions, the report says there is not enough data.
 A session counts only when its transcript has at least one answered prompt.
 A session closed before the first answer is not counted, so the count grows
-slower than the number of sessions started.
+slower than the number of sessions started. A resumed session counts only the
+turns since its first prompt in the log: earlier ones were made before it got
+a group.
 
 For the Claude Code status line, `brevity-stats --hud-line` prints one line.
 It reads the status-line JSON on stdin:
@@ -172,7 +174,7 @@ It reads the status-line JSON on stdin:
 The status line runs on every redraw, so `--hud-line` computes nothing
 itself. It reads two caches in `~/.local/state/brevity/`: `stats.json`, the
 full report, and `hud/<session>.json`, the current session's numbers. A stale
-cache is rebuilt in the background: the report after 6 hours, the session
+cache is rebuilt in the background: the report after 15 minutes, the session
 after a minute. So a new session shows its numbers from the second redraw, and
 they lag by up to a minute. `brevity-stats --write-cache` rebuilds the report
 now. A failed rebuild shows `brev: stats error`; the error is in `stats.json`.

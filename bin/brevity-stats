@@ -75,7 +75,8 @@ STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "brevi
 NUDGE = Path(__file__).resolve().parent / "brevity-nudge"
 MIN_SESSIONS = 10
 BOOT = 2000
-CACHE_TTL = 6 * 3600    # the full report, refreshed in the background
+CACHE_TTL = 15 * 60     # the full report, refreshed in the background
+CUTOFF_SLACK = 60       # seconds between a prompt in the transcript and in the log
 SESSION_TTL = 60        # one session's cost per turn, for the status line
 HUD_KEEP = 30 * 86400   # a session cache not rewritten for 30 days is removed
 SAFE_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")  # a session id fit for a file name or a glob
@@ -156,13 +157,33 @@ def is_prompt(r):
     return bool(first.strip()) and not first.lstrip().startswith("<task-notification>")
 
 
-def turns_claude(path):
-    """[(output_tokens, api_calls)] per prompt, and the commonest model."""
+def parse_ts(s):
+    """An ISO timestamp from a transcript or the log, as UTC; None if it is not one."""
+    if not isinstance(s, str):
+        return None
+    try:
+        t = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+def before(r, cutoff):
+    """A transcript line written before the session entered the A/B log. A
+    resumed session carries its earlier turns, made before its group was
+    chosen; counting them would blur the comparison."""
+    t = parse_ts(r.get("timestamp"))
+    return cutoff is not None and t is not None and t < cutoff
+
+
+def turns_claude(path, cutoff=None):
+    """[(output_tokens, api_calls)] per prompt from cutoff on, and the commonest model."""
     turns, cur, models = [], None, Counter()
     for r in lines(path):
         if is_prompt(r):
-            cur = {}
-            turns.append(cur)
+            cur = None if before(r, cutoff) else {}
+            if cur is not None:
+                turns.append(cur)
         elif r.get("type") == "assistant" and not r.get("isSidechain") and cur is not None:
             m = r.get("message")
             if not isinstance(m, dict):
@@ -176,8 +197,9 @@ def turns_claude(path):
     return [(sum(t.values()), len(t)) for t in turns if t], models
 
 
-def turns_codex(path):
+def turns_codex(path, cutoff=None):
     order, out, calls, models, sid = [], defaultdict(int), defaultdict(int), Counter(), None
+    old = set()  # turns that began before cutoff
     for r in lines(path):
         p = r.get("payload")
         if not isinstance(p, dict):
@@ -192,8 +214,13 @@ def turns_codex(path):
         tid, o = p.get("turn_id"), u.get("output_tokens") if isinstance(u, dict) else None
         if not isinstance(tid, str) or not isinstance(o, int):
             continue
-        if tid not in out:
-            order.append(tid)
+        if tid not in out and tid not in old:
+            if before(r, cutoff):
+                old.add(tid)
+            else:
+                order.append(tid)
+        if tid in old:
+            continue
         out[tid] += o
         calls[tid] += 1
         if p.get("model"):
@@ -327,7 +354,10 @@ def session_row(sid, s, a):
     if path is None:
         return "no_transcript"
     agent = "codex" if is_codex(path) else "claude"
-    turns, models = (turns_codex if agent == "codex" else turns_claude)(path)
+    # The hook logs a prompt a moment after the transcript records it.
+    first = parse_ts(s["first"])
+    cutoff = first - dt.timedelta(seconds=CUTOFF_SLACK) if first else None
+    turns, models = (turns_codex if agent == "codex" else turns_claude)(path, cutoff)
     if not turns:
         return "no_turns"
     arm = next(iter(s["arms"]))

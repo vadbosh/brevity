@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.5 — 2026-12-08
+
+- **A resumed session counts from its first logged prompt.** Its earlier turns
+  were made before it got a group, and a control session resumed from before
+  the test carried turns that had the reminder: one had 184 turns since
+  20:08 UTC by that count. `brevity-stats` now skips transcript turns older
+  than the session's first line in `ab.jsonl` (60 s slack).
+- **The report rebuilds every 15 minutes**, not every 6 hours: the status-line
+  counter did not move for hours after a new session started. The rebuild
+  runs in the background, so a redraw does not wait for it.
+
 ## 0.4.4 — 2026-12-08
 
 - **Session caches no longer pile up.** `~/.local/state/brevity/hud/` kept

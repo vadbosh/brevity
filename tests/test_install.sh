@@ -240,6 +240,15 @@ check "a ** session id finds no transcript" '[ "$(sj .skipped.no_transcript)" = 
 mkdir -p "$hs/hud"; : > "$hs/hud/OLD.json"; touch -d '31 days ago' "$hs/hud/OLD.json"; : > "$hs/hud/NEW.json"
 HOME="$H" "$SRC/bin/brevity-stats" --log "$hs/ab.jsonl" --line-tokens 10 --write-cache "$hs/stats.json" >/dev/null
 check "a report rebuild drops session caches older than 30 days" '[ ! -e "$hs/hud/OLD.json" ] && [ -e "$hs/hud/NEW.json" ]'
+# A resumed session: one turn before it entered the log, one after.
+{ echo '{"type":"user","timestamp":"2026-12-08T10:00:00.000Z","message":{"content":"old"}}'
+  echo '{"type":"assistant","timestamp":"2026-12-08T10:00:05.000Z","message":{"id":"o1","usage":{"output_tokens":900}}}'
+  echo '{"type":"user","timestamp":"2026-12-08T12:00:00.500Z","message":{"content":"new"}}'
+  echo '{"type":"assistant","timestamp":"2026-12-08T12:00:05.000Z","message":{"id":"n1","usage":{"output_tokens":100}}}'; } > "$TMP/tr/R1.jsonl"
+printf '{"ts":"2026-12-08T12:00:01Z","session_id":"R1","arm":"control","transcript_path":"%s"}\n' "$TMP/tr/R1.jsonl" > "$TMP/ab4.jsonl"
+HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab4.jsonl" --line-tokens 10 --json > "$TMP/stats.json"
+check "a resumed session counts from its first logged prompt" \
+      '[ "$(sj .agents.claude.control.turns)" = 1 ] && [ "$(sj .agents.claude.control.output_per_turn_median)" = 100 ]'
 
 echo
 echo "$pass passed, $fail failed"
