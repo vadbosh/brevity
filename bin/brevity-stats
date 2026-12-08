@@ -77,6 +77,7 @@ MIN_SESSIONS = 10
 BOOT = 2000
 CACHE_TTL = 6 * 3600    # the full report, refreshed in the background
 SESSION_TTL = 60        # one session's cost per turn, for the status line
+HUD_KEEP = 30 * 86400   # a session cache not rewritten for 30 days is removed
 SAFE_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")  # a session id fit for a file name or a glob
 
 
@@ -423,6 +424,17 @@ def rebuild(path, build):
     return True
 
 
+def prune_hud(state):
+    """Drop per-session caches nobody has redrawn for HUD_KEEP: one file per
+    session would otherwise grow without end. Runs with the report rebuild."""
+    for p in (state / "hud").glob("*"):
+        if p.is_file() and age(p) > HUD_KEEP:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
 def session_numbers(a, sid, transcript):
     """{"cost", "turns"} of one session; nulls when it is not in the log."""
     s = read_log(a.log, None).get(sid)
@@ -528,6 +540,7 @@ def main():
         return
     if a.write_cache:
         if rebuild(a.write_cache, lambda: (ready(), compute(a))[1]):
+            prune_hud(a.log.parent)
             print(f"wrote {a.write_cache}")
         return
     ready()

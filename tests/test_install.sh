@@ -237,6 +237,9 @@ HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab3.jsonl" --line-tokens 10 --jso
 check "odd transcripts and a ** id: the report still runs" '[ "$rc" -eq 0 ]'
 check "a task notification is not a turn" '[ "$(sj .agents.claude.control.turns)" = 2 ]'
 check "a ** session id finds no transcript" '[ "$(sj .skipped.no_transcript)" = 1 ]'
+mkdir -p "$hs/hud"; : > "$hs/hud/OLD.json"; touch -d '31 days ago' "$hs/hud/OLD.json"; : > "$hs/hud/NEW.json"
+HOME="$H" "$SRC/bin/brevity-stats" --log "$hs/ab.jsonl" --line-tokens 10 --write-cache "$hs/stats.json" >/dev/null
+check "a report rebuild drops session caches older than 30 days" '[ ! -e "$hs/hud/OLD.json" ] && [ -e "$hs/hud/NEW.json" ]'
 
 echo
 echo "$pass passed, $fail failed"

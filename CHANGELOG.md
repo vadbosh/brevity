@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.4 — 2026-12-08
+
+- **Session caches no longer pile up.** `~/.local/state/brevity/hud/` kept
+  one file per session forever; the report rebuild now removes those not
+  updated for 30 days. A session still in use rewrites its file every minute,
+  so it is never removed.
+
 ## 0.4.3 — 2026-12-08
 
 Fixes from a review of 0.2.0–0.4.2.

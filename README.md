@@ -176,6 +176,7 @@ cache is rebuilt in the background: the report after 6 hours, the session
 after a minute. So a new session shows its numbers from the second redraw, and
 they lag by up to a minute. `brevity-stats --write-cache` rebuilds the report
 now. A failed rebuild shows `brev: stats error`; the error is in `stats.json`.
+The report rebuild also removes session caches not updated for 30 days.
 
 The test does not measure the rule file. Both groups load `rules/brevity.md`,
 so the result is what the reminder adds on top of the rule. To turn the test
