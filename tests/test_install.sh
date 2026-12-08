@@ -45,7 +45,7 @@ fresh
 inst; rc=$?
 check "install exits 0" '[ "$rc" -eq 0 ]'
 check "verify step passed" 'grep -q "ok — brevity-nudge prints the hook JSON" "$TMP/out"'
-for f in .local/bin/brevity-nudge .claude/rules/brevity.md .codex/memories/brevity.md \
+for f in .local/bin/brevity-nudge .local/bin/brevity-stats .claude/rules/brevity.md .codex/memories/brevity.md \
          .config/opencode/instructions/brevity.md .config/opencode/plugins/brevity-nudge.ts; do
     check "installed $f" '[ -f "$H/$f" ]'
 done
@@ -87,7 +87,7 @@ check "claude: foreign hook kept"    '[ "$(others "$H/.claude/settings.json")" -
 check "codex: AGENTS.md line gone"   '! grep -q "brevity.md" "$H/.codex/AGENTS.md"'
 check "opencode: rule unlisted, other kept" \
       '[ "$(jq -c .instructions "$H/.config/opencode/opencode.json")" = "[\"~/.config/opencode/instructions/other.md\"]" ]'
-for f in .local/bin/brevity-nudge .claude/rules/brevity.md .config/opencode/plugins/brevity-nudge.ts; do
+for f in .local/bin/brevity-nudge .local/bin/brevity-stats .claude/rules/brevity.md .config/opencode/plugins/brevity-nudge.ts; do
     check "removed $f" '[ ! -e "$H/$f" ]'
 done
 
@@ -153,6 +153,20 @@ check "few sessions: not enough"        '[ "$(sj .agents.claude.enough)" = false
 stats --since 2026-12-09 --json > "$TMP/stats.json"
 check "--since filters sessions out"    '[ "$(sj ".agents | length")" = 0 ]'
 check "text report names the arms"     'stats | grep -q "net saving: 206 tokens/turn"'
+stats --json > "$TMP/stats.json"
+check "the label counts sessions while data is short" '[ "$(sj .hud)" = "brev A/B 1/1" ]'
+stats --write-cache "$TMP/cache/stats.json" > "$TMP/out"
+check "--write-cache writes the JSON, prints only the path" \
+      '[ "$(jq -r .hud "$TMP/cache/stats.json")" = "brev A/B 1/1" ] && [ "$(cat "$TMP/out")" = "wrote $TMP/cache/stats.json" ]'
+# Ten sessions a group: T1 and C1 copied, the same numbers in each.
+for i in $(seq 1 10); do
+    cp "$TMP/tr/T1.jsonl" "$TMP/tr/T1-$i.jsonl"; cp "$TMP/tr/C1.jsonl" "$TMP/tr/C1-$i.jsonl"
+    printf '{"ts":"2026-12-08T00:00:00Z","session_id":"T1-%d","arm":"treat","transcript_path":"%s"}\n' "$i" "$TMP/tr/T1-$i.jsonl"
+    printf '{"ts":"2026-12-08T00:00:00Z","session_id":"C1-%d","arm":"control","transcript_path":"%s"}\n' "$i" "$TMP/tr/C1-$i.jsonl"
+done > "$TMP/ab.jsonl"
+stats --json > "$TMP/stats.json"
+# 94.3 against 300 a turn: the reminder's arm costs 69 % less.
+check "enough data: the label shows the change and its interval" '[ "$(sj .hud)" = "brev −69% [−69..−69]" ]'
 
 echo
 echo "$pass passed, $fail failed"

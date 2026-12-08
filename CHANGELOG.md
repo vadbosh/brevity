@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — 2026-12-08
+
+- **A label for a status line.** `brevity-stats --write-cache` writes the
+  report as JSON to `~/.local/state/brevity/stats.json`, with a `hud` field:
+  `brev A/B 3/14` while either group has fewer than 10 sessions, then
+  `brev −12% [−20..−4]`, the change in the cost of a turn with the reminder.
+- **`brevity-stats` is installed** to `~/.local/bin`, so a status line can
+  refresh the cache without knowing where this repository is checked out.
+  `release.sh check` and `uninstall.sh` cover the new copy.
+
 ## 0.2.0 — 2026-12-08
 
 - **An A/B test in your own sessions.** `brevity-nudge` now prints nothing in

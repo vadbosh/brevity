@@ -28,6 +28,7 @@ version() {
 installed() {
     cat <<EOF
 bin/brevity-nudge $HOME/.local/bin/brevity-nudge
+bin/brevity-stats $HOME/.local/bin/brevity-stats
 rules/brevity.md $HOME/.claude/rules/brevity.md
 rules/brevity.md $HOME/.codex/memories/brevity.md
 rules/brevity.md $HOME/.config/opencode/instructions/brevity.md

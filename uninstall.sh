@@ -45,5 +45,6 @@ done
 
 say "── commands ──"
 remove_file "$BIN_DIR/brevity-nudge"
+remove_file "$BIN_DIR/brevity-stats"
 say "Benchmark results stay: ${XDG_STATE_HOME:-$HOME/.local/state}/brevity-eval/"
 say "The A/B log stays: ${XDG_STATE_HOME:-$HOME/.local/state}/brevity/ab.jsonl"

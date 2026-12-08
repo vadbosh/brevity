@@ -144,6 +144,13 @@ Codex models, pass `--io-ratio` and `--cache-read`.
 The result is the net saving per turn with a 95% confidence interval. When a
 group has fewer than 10 sessions, the report says there is not enough data.
 
+For a status line, `brevity-stats --write-cache` writes the same JSON to
+`~/.local/state/brevity/stats.json`. Its `hud` field is a short label. While
+the data is short, it is `brev A/B 3/14`: sessions in the control group and in
+the reminder group. Then it is `brev −12% [−20..−4]`: the change in the cost of
+a turn with the reminder, and its 95% interval. The report reads every transcript, so
+a status line must read this file and not run `brevity-stats` on each redraw.
+
 The test does not measure the rule file. Both groups load `rules/brevity.md`,
 so the result is what the reminder adds on top of the rule. To turn the test
 off, start the assistant with `BREVITY_AB=off` in its environment: every

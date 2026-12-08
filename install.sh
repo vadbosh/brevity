@@ -8,6 +8,7 @@
 #
 # What goes where:
 #   ~/.local/bin/brevity-nudge         the one-line reminder, run on every prompt
+#   ~/.local/bin/brevity-stats         the A/B report; --write-cache feeds a status line
 #   ~/.claude/rules/  ~/.codex/memories/  ~/.config/opencode/instructions/
 #                                      brevity.md, the rule
 #   ~/.config/opencode/plugins/        brevity-nudge.ts
@@ -96,6 +97,7 @@ detect_ides() {
 
 say "── commands ──"
 install_file "$SRC/bin/brevity-nudge" "$BIN_DIR/brevity-nudge" 755
+install_file "$SRC/bin/brevity-stats" "$BIN_DIR/brevity-stats" 755
 
 unwired=""
 found=0

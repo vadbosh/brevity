@@ -39,8 +39,16 @@ Usage:
   brevity-stats --since 2026-12-08   sessions whose first prompt is that day or later
   brevity-stats --agent claude       one assistant
   brevity-stats --json               the same, machine-readable
+  brevity-stats --write-cache        write the JSON to $XDG_STATE_HOME/brevity/stats.json,
+                                     with a short "hud" label, for a status line
+
+The "hud" label is for Claude Code: `brev A/B 3/14` (control/treat sessions)
+until each group has MIN_SESSIONS, then `brev −12% [−20..−4]`: how the cost of
+a turn changes with the reminder, and its 95 % interval. A status line reads
+the file; it must not run this on every redraw.
 """
 import argparse
+import datetime as dt
 import json
 import os
 import random
@@ -243,12 +251,37 @@ def fmt(v):
     return "—" if v is None else str(v)
 
 
+def signed(v):
+    return f"−{-v}" if v < 0 else f"+{v}" if v > 0 else "0"
+
+
+def hud_label(res):
+    """A short label for Claude Code's status line; see the module docstring."""
+    s = res["agents"].get("claude")
+    if not s:
+        return "brev A/B 0/0"
+    if not s["enough"] or s.get("ci95_pct") is None:
+        return f"brev A/B {s['control']['sessions']}/{s['treat']['sessions']}"
+    # Saving > 0 means a cheaper turn; the label shows the change of cost.
+    lo, hi = s["ci95_pct"]
+    return f"brev {signed(-s['net_saving_pct'])}% [{signed(-hi)}..{signed(-lo)}]"
+
+
+def write_cache(res, path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(res, indent=2) + "\n")
+    tmp.replace(path)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--log", type=Path, default=STATE / "ab.jsonl")
     ap.add_argument("--since", help="YYYY-MM-DD, by the session's first logged prompt")
     ap.add_argument("--agent", choices=["claude", "codex", "all"], default="all")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--write-cache", nargs="?", type=Path, const=STATE / "stats.json", default=None,
+                    metavar="PATH", help="write the JSON there (default: %(const)s) and print nothing else")
     ap.add_argument("--line-tokens", type=int, default=None, help="tokens in the reminder line (default: chars / 4)")
     ap.add_argument("--io-ratio", type=float, default=5.0, help="output price / input price")
     ap.add_argument("--cache-write", type=float, default=2.0, help="cache write price / input price")
@@ -288,7 +321,12 @@ def main():
                            "cache_write": a.cache_write, "cache_read": a.cache_read},
            "skipped": dict(skipped),
            "agents": {ag: summarise(rs, a) for ag, rs in sorted(rows.items())}}
-    if a.json:
+    res["hud"] = hud_label(res)
+    res["generated_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    if a.write_cache:
+        write_cache(res, a.write_cache)
+        print(f"wrote {a.write_cache}")
+    elif a.json:
         json.dump(res, sys.stdout, indent=2)
         print()
     else:
