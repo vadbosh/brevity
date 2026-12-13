@@ -11,9 +11,13 @@
 #                       the line into the system prompt of every request
 #   bin/brevity-eval    runs this too, so the benchmark measures the shipped text
 #
-# A/B test. In hook mode, 20 % of sessions are the control arm: the hook prints
-# nothing for them, for the whole session. The arm is a hash of session_id, so
-# it never changes within a session. Each prompt with a session_id is logged
+# A/B test. In hook mode, some sessions are the control arm: the hook prints
+# nothing for them, for the whole session. A new session's arm is a hash of
+# session_id: control below CONTROL_PCT_RAMP (50 %) while the log holds fewer
+# than CONTROL_MIN (10) control sessions, below CONTROL_PCT (20 %) after —
+# at 20 % alone the control group took weeks to fill. A session already in
+# the log keeps its logged arm, so crossing the threshold never moves a
+# session between arms. Each prompt with a session_id is logged
 # to $XDG_STATE_HOME/brevity/ab.jsonl (session, arm, transcript path), and
 # bin/brevity-stats compares the arms from the transcripts. The test measures
 # the reminder only: rules/brevity.md is loaded in both arms.
@@ -25,6 +29,8 @@ set -euo pipefail
 
 LINE='Brevity (rules/brevity.md): answer concisely, answer first; no preamble, closing recap or closing offer; do not retell tool output; one line per phase of a tool run; never cut a negation, number, path, command, error string or warning; proof output and sections other rules require stay; a reader who asks for more detail or progress updates, or did not follow, gets it.'
 CONTROL_PCT=20
+CONTROL_PCT_RAMP=50
+CONTROL_MIN=10
 
 if [ "${1:-}" = "--text" ]; then
   # The payload on stdin is not needed; drain it so the writer never blocks.
@@ -48,9 +54,25 @@ if [ "${BREVITY_AB:-on}" != off ] && [ -n "$payload" ] && [ -n "$LOG" ]; then
   sid="$(jq -rn 'input | objects | .session_id | strings' <<<"$payload" 2>/dev/null | head -1 || true)"
 fi
 if [ -n "$sid" ]; then
-  # sha256sum on Linux, shasum on macOS.
-  h="$( { printf '%s' "$sid" | sha256sum 2>/dev/null || printf '%s' "$sid" | shasum -a 256; } | cut -c1-8 || true)"
-  if [[ "$h" =~ ^[0-9a-f]{8}$ ]] && [ $((16#$h % 100)) -lt "$CONTROL_PCT" ]; then arm=control; fi
+  # A session already logged keeps its arm. -F: the id is a literal string.
+  prev=''
+  if [ -f "$LOG" ]; then
+    prev="$(grep -F "\"session_id\":\"$sid\"" "$LOG" 2>/dev/null | head -1 | jq -r '.arm // empty' 2>/dev/null || true)"
+  fi
+  if [ "$prev" = control ] || [ "$prev" = treat ]; then
+    arm=$prev
+  else
+    pct=$CONTROL_PCT
+    n=0
+    if [ -f "$LOG" ]; then
+      n="$(jq -r 'select(.arm == "control") | .session_id' "$LOG" 2>/dev/null | sort -u | wc -l || true)"
+    fi
+    [[ "$n" =~ ^[[:space:]]*[0-9]+$ ]] || n=0
+    [ "$n" -lt "$CONTROL_MIN" ] && pct=$CONTROL_PCT_RAMP
+    # sha256sum on Linux, shasum on macOS.
+    h="$( { printf '%s' "$sid" | sha256sum 2>/dev/null || printf '%s' "$sid" | shasum -a 256; } | cut -c1-8 || true)"
+    if [[ "$h" =~ ^[0-9a-f]{8}$ ]] && [ $((16#$h % 100)) -lt "$pct" ]; then arm=control; fi
+  fi
   {
     mkdir -p "$(dirname "$LOG")" &&
       jq -cn --arg s "$sid" --arg a "$arm" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

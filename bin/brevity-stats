@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """brevity-stats: what the brevity-nudge reminder saves in real sessions.
 
-brevity-nudge runs an A/B test: 20 % of sessions (by a hash of session_id) get
-no reminder, and every prompt is logged to $XDG_STATE_HOME/brevity/ab.jsonl
+brevity-nudge runs an A/B test: some sessions (by a hash of session_id; 50 %
+until the log has 10 control sessions, 20 % after) get no reminder, and every prompt is logged to $XDG_STATE_HOME/brevity/ab.jsonl
 with its arm and transcript path. This reads that log, opens each session's
 transcript and compares the arms.
 

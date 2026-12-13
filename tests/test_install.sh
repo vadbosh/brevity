@@ -99,19 +99,32 @@ check "--text prints the bare line" '"$SRC/bin/brevity-nudge" --text </dev/null 
 echo "── brevity-nudge: A/B test ──"
 S="$TMP/state"
 nudge() { XDG_STATE_HOME="$S" "$SRC/bin/brevity-nudge" "$@"; }
-ctrl=0
+ctrl=0; ramp_at=0
 for i in $(seq 1 200); do
     [ -z "$(printf '{"session_id":"s-%d","transcript_path":"/t/%d.jsonl"}' "$i" "$i" | nudge)" ] && ctrl=$((ctrl + 1))
+    [ "$ramp_at" -eq 0 ] && [ "$ctrl" -ge 10 ] && ramp_at=$i
 done
-check "about 20 % of 200 sessions are control ($ctrl)" '[ "$ctrl" -ge 25 ] && [ "$ctrl" -le 55 ]'
-check "one log line per prompt" '[ "$(wc -l < "$S/brevity/ab.jsonl")" -eq 200 ]'
+# 50 % until 10 control sessions (about 20 sessions), then 20 %.
+check "10 control sessions within 35 sessions at 50 % (took $ramp_at)" '[ "$ramp_at" -ge 10 ] && [ "$ramp_at" -le 35 ]'
+loglines=$(wc -l < "$S/brevity/ab.jsonl")
+after=$(( (ctrl - 10) * 100 / (200 - ramp_at) ))
+check "about 20 % control after that ($after %)" '[ "$after" -ge 10 ] && [ "$after" -le 30 ]'
+# A session made control by the 50 % rule (20 <= hash % 100 < 50) stays control.
+hpct() { printf '%s' "$1" | sha256sum | cut -c1-8 | { read -r h; echo $((16#$h % 100)); }; }
+rid=""
+for i in $(seq 1 "$ramp_at"); do p=$(hpct "s-$i"); [ "$p" -ge 20 ] && [ "$p" -lt 50 ] && { rid="s-$i"; break; }; done
+check "a session in the 50 % band keeps control after the threshold ($rid)" \
+      '[ -n "$rid" ] && [ -z "$(printf "{\"session_id\":\"%s\"}" "$rid" | nudge)" ]'
+check "a new session in that band is treat after the threshold" \
+      'for i in $(seq 1000 1100); do p=$(hpct "n-$i"); [ "$p" -ge 20 ] && [ "$p" -lt 50 ] && break; done; [ -n "$(printf "{\"session_id\":\"n-%s\"}" "$i" | nudge)" ]'
+check "one log line per prompt" '[ "$loglines" -eq 200 ]'
 check "log line has session, arm, transcript" \
-      '[ "$(head -1 "$S/brevity/ab.jsonl" | jq -r "[.session_id, .arm, .transcript_path] | join(\" \")")" = "s-1 treat /t/1.jsonl" ]'
+      '[ "$(head -1 "$S/brevity/ab.jsonl" | jq -r "[.session_id, .arm, .transcript_path] | join(\" \")")" = "s-1 control /t/1.jsonl" ]'
 cid="$(jq -r 'select(.arm == "control") | .session_id' "$S/brevity/ab.jsonl" | head -1)"
 check "a control session stays control" '[ -z "$(printf "{\"session_id\":\"%s\"}" "$cid" | nudge)" ]'
 check "BREVITY_AB=off: control session gets the line" \
       'printf "{\"session_id\":\"%s\"}" "$cid" | BREVITY_AB=off nudge | jq -e .hookSpecificOutput.additionalContext >/dev/null'
-check "BREVITY_AB=off: nothing logged" '[ "$(wc -l < "$S/brevity/ab.jsonl")" -eq 201 ]'
+check "BREVITY_AB=off: nothing logged" '[ "$(wc -l < "$S/brevity/ab.jsonl")" -eq $((loglines + 3)) ]'
 check "payload that is not JSON: the line, no failure" 'echo "not json" | nudge | jq -e .hookSpecificOutput >/dev/null'
 check "--text is never control" '[ -n "$(printf "{\"session_id\":\"%s\"}" "$cid" | nudge --text)" ]'
 

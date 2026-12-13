@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.6 — 2026-12-13
+
+- **The control group fills faster.** At 20% the control group had 3 sessions
+  after 5 days and about 12 more days to go; the status line sat at
+  `collecting 13/20`. A new session now goes to control at 50% while the log
+  holds fewer than 10 control sessions, at 20% after. A session already in the
+  log keeps its logged arm, so crossing the threshold moves nobody. The
+  reminder text did not change.
+
 ## 0.4.5 — 2026-12-08
 
 - **A resumed session counts from its first logged prompt.** Its earlier turns
