@@ -2,9 +2,10 @@
 """brevity-stats: what the brevity-nudge reminder saves in real sessions.
 
 brevity-nudge runs an A/B test: some sessions (by a hash of session_id; 50 %
-until the log has 10 control sessions, 20 % after) get no reminder, and every prompt is logged to $XDG_STATE_HOME/brevity/ab.jsonl
-with its arm and transcript path. This reads that log, opens each session's
-transcript and compares the arms.
+until the log has 10 control sessions, 20 % after) get no reminder, and every
+prompt is logged to $XDG_STATE_HOME/brevity/ab.jsonl with its arm and
+transcript path. This reads that log, opens each session's transcript and
+compares the arms.
 
 The unit is the session, not the turn: turns of one session are not
 independent. Per session:
@@ -12,11 +13,14 @@ independent. Per session:
   output/turn   output tokens per user prompt, from the transcript's usage
                 (Claude Code: assistant messages, deduplicated by message id,
                 subagents excluded; Codex: token_usage_record per turn_id)
-  overhead/turn the reminder's own price, treat arm only. The line is written
-                to the prompt cache once and read on every later API call of
-                the session; that input is converted into output-token
-                equivalents: line_tokens * (cache_write + cache_read * later
-                calls) / io_ratio. Approximate: compaction drops old
+  overhead/turn the reminder's own price, treat arm only. One reminder per
+                line of the log, not per turn: the hook also fires on a
+                message sent while the assistant works and on a background
+                task's notification. Each reminder is written to the prompt
+                cache once and read on every later API call of the session;
+                that input is converted into output-token equivalents:
+                line_tokens * (cache_write + cache_read * later calls)
+                / io_ratio. Approximate: compaction drops old
                 reminders (less than this), an idle gap past the cache TTL
                 writes them again (more).
   cost/turn     output/turn + overhead/turn
@@ -51,12 +55,15 @@ The "hud" label is for Claude Code's status line:
   brev: collecting 7/20     collecting: sessions towards MIN_SESSIONS per group
   brev: −12% tokens         the cost of a turn with the reminder, against
                             without; the 95 % interval does not include 0
-  brev: no effect           the interval includes 0: no difference shown
-  brev: stats error         the last rebuild failed; stats.json has the error
+  brev: −52% tokens, not proven yet
+                            the interval includes 0: the difference may be
+                            chance. Not the same as "no effect"
+  brev: stats error        the last rebuild failed; stats.json has the error
 A status line must not compute anything on a redraw: --hud-line only reads
 caches and starts their rebuilds in the background.
 """
 import argparse
+import bisect
 import datetime as dt
 import fcntl
 import json
@@ -85,7 +92,7 @@ SAFE_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")  # a session id fit for a file na
 # ---------------------------------------------------------------- the log
 
 def read_log(path, since):
-    """session_id -> {arms, transcript, first}. Unparseable lines are skipped."""
+    """session_id -> {arms, transcript, first, prompts}. Unparseable lines are skipped."""
     sessions = {}
     if not path.exists():
         return sessions
@@ -97,8 +104,9 @@ def read_log(path, since):
             continue
         if not all(isinstance(v, str) for v in (sid, arm, ts)):
             continue
-        s = sessions.setdefault(sid, {"arms": set(), "transcript": None, "first": ts})
+        s = sessions.setdefault(sid, {"arms": set(), "transcript": None, "first": ts, "prompts": []})
         s["arms"].add(arm)
+        s["prompts"].append(ts)
         s["transcript"] = r.get("transcript_path") or s["transcript"]
         s["first"] = min(s["first"], ts)
     if since:
@@ -152,8 +160,9 @@ def is_prompt(r):
         first = c
     else:
         return False
-    # A background task's completion arrives as a user line; the hook never
-    # sees it, and the reader did not write it.
+    # A background task's completion arrives as a user line, but the reader did
+    # not write it: not a turn. The hook does fire on it, and overhead() counts
+    # that reminder from the log.
     return bool(first.strip()) and not first.lstrip().startswith("<task-notification>")
 
 
@@ -177,8 +186,9 @@ def before(r, cutoff):
 
 
 def turns_claude(path, cutoff=None):
-    """[(output_tokens, api_calls)] per prompt from cutoff on, and the commonest model."""
-    turns, cur, models = [], None, Counter()
+    """From cutoff on: output tokens per prompt, the time of each API call
+    (None where the line has none), and how often each model answered."""
+    turns, calls, cur, models = [], [], None, Counter()
     for r in lines(path):
         if is_prompt(r):
             cur = None if before(r, cutoff) else {}
@@ -191,14 +201,16 @@ def turns_claude(path, cutoff=None):
             u = m.get("usage")
             mid, out = m.get("id"), u.get("output_tokens") if isinstance(u, dict) else None
             if isinstance(mid, str) and isinstance(out, int):
-                if mid not in cur and m.get("model"):
-                    models[m["model"]] += 1
+                if mid not in cur:
+                    calls.append(parse_ts(r.get("timestamp")))
+                    if m.get("model"):
+                        models[m["model"]] += 1
                 cur[mid] = max(cur.get(mid, 0), out)
-    return [(sum(t.values()), len(t)) for t in turns if t], models
+    return [sum(t.values()) for t in turns if t], calls, models
 
 
 def turns_codex(path, cutoff=None):
-    order, out, calls, models, sid = [], defaultdict(int), defaultdict(int), Counter(), None
+    order, out, calls, models, sid = [], defaultdict(int), [], Counter(), None
     old = set()  # turns that began before cutoff
     for r in lines(path):
         p = r.get("payload")
@@ -222,20 +234,28 @@ def turns_codex(path, cutoff=None):
         if tid in old:
             continue
         out[tid] += o
-        calls[tid] += 1
+        calls.append(parse_ts(r.get("timestamp")))
         if p.get("model"):
             models[p["model"]] += 1
-    return [(out[t], calls[t]) for t in order], models
+    return [out[t] for t in order], calls, models
 
 
 # ---------------------------------------------------------------- numbers
 
-def overhead(turns, a):
-    """The reminder's cost over a treat session, in output-token equivalents."""
-    total, later = 0.0, sum(c for _, c in turns)
-    for _, c in turns:
-        total += a.line_tokens * (a.cache_write + a.cache_read * max(later - 1, 0)) / a.io_ratio
-        later -= c
+def overhead(prompts, calls, a):
+    """The reminders' cost over a treat session, in output-token equivalents.
+
+    prompts: the session's log times, one reminder each. calls: API call times;
+    a call without one counts as later than every reminder.
+    """
+    timed = sorted(c for c in calls if c is not None)
+    untimed = len(calls) - len(timed)
+    total = 0.0
+    for p in prompts:
+        t = parse_ts(p)
+        later = len(calls) if t is None else untimed + len(timed) - bisect.bisect_left(timed, t)
+        if later:  # no call after it: nobody was billed for this reminder
+            total += a.line_tokens * (a.cache_write + a.cache_read * (later - 1)) / a.io_ratio
     return total
 
 
@@ -329,14 +349,16 @@ def hud_label(res):
         # Progress towards MIN_SESSIONS in each group.
         done = min(c, MIN_SESSIONS) + min(t, MIN_SESSIONS)
         return f"brev: collecting {done}/{2 * MIN_SESSIONS}"
-    lo, hi = s["ci95"]  # tokens, not the rounded percentages
-    if lo <= 0 <= hi:
-        return "brev: no effect"
     # Saving > 0 means a cheaper turn; the label shows the change of cost.
     base = s["control"]["cost_per_turn_median"]
     pct = -100 * s["net_saving_per_turn"] / base if base else 0
-    shown = round(pct) if abs(pct) >= 1 else round(pct, 1) or (0.1 if pct > 0 else -0.1)
-    return f"brev: {signed(shown)}% tokens"
+    if pct and abs(pct) < 1:
+        shown = round(pct, 1) or (0.1 if pct > 0 else -0.1)
+    else:
+        shown = round(pct)
+    lo, hi = s["ci95"]  # tokens, not the rounded percentages
+    unproven = ", not proven yet" if lo <= 0 <= hi else ""
+    return f"brev: {signed(shown)}% tokens{unproven}"
 
 
 def write_cache(res, path):
@@ -357,13 +379,13 @@ def session_row(sid, s, a):
     # The hook logs a prompt a moment after the transcript records it.
     first = parse_ts(s["first"])
     cutoff = first - dt.timedelta(seconds=CUTOFF_SLACK) if first else None
-    turns, models = (turns_codex if agent == "codex" else turns_claude)(path, cutoff)
+    turns, calls, models = (turns_codex if agent == "codex" else turns_claude)(path, cutoff)
     if not turns:
         return "no_turns"
     arm = next(iter(s["arms"]))
     n = len(turns)
-    oh = overhead(turns, a) if arm == "treat" else 0.0
-    opt = sum(o for o, _ in turns) / n
+    oh = overhead(s["prompts"], calls, a) if arm == "treat" else 0.0
+    opt = sum(turns) / n
     return {"session_id": sid, "agent": agent, "arm": arm, "turns": n,
             "model": models.most_common(1)[0][0] if models else None,
             "output_per_turn": opt, "overhead_per_turn": oh / n,

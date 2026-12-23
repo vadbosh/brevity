@@ -139,7 +139,9 @@ bin/brevity-stats --json
 `~/.claude/projects/` and `~/.codex/sessions/`. For each session it computes
 the cost of one turn: the output tokens plus the price of the reminder itself.
 The reminder stays in the context, so every later API call reads it again from
-the cache. The report counts that input as output tokens at Anthropic prices.
+the cache. One turn can carry several reminders. The hook also fires on a
+message sent while the assistant works and on the notification of a finished
+background task. The report counts that input as output tokens at Anthropic prices.
 Output costs 5 times input, a cache write 2 times, a cache read 0.1 times.
 These prices apply to every assistant in one run. For Codex models, run
 `--agent codex` with their own `--io-ratio` and `--cache-read`, and
@@ -162,9 +164,10 @@ It reads the status-line JSON on stdin:
 
 - `brev: −12% tokens` — with the reminder, one turn costs 12% fewer tokens
   than without it, the reminder's own price included. This is the saving.
-  `brev: no effect` means the 95% interval includes 0: no difference is
-  shown. `brev: collecting 7/20` means the data is short: 10 sessions are
-  needed in each group.
+  `brev: −52% tokens, not proven yet` is an estimate whose 95%
+  interval includes 0: the difference may be chance. It does not mean that
+  there is no effect. `brev: collecting 7/20` means the data is short: 10
+  sessions are needed in each group.
 - `29 turns` — turns in the current session so far: your prompts with an
   answer.
 - `this ses: 6.2k/turn` — what one turn of the current session costs.

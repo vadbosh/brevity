@@ -136,15 +136,20 @@ echo "── brevity-stats ──"
 mkdir -p "$TMP/tr" "$H/.codex/sessions/2026/12/08"
 a() { printf '{"type":"assistant","message":{"id":"%s","model":"m","usage":{"output_tokens":%d}}%s}\n' "$1" "$2" "${3:-}"; }
 u='{"type":"user","message":{"content":"question"}}'
-{ echo "$u"; a a 100; a a 100; echo '{"type":"user","message":{"content":[{"type":"tool_result"}]}}'
-  echo "$u"; a b 50; a c 30; a z 999 ',"isSidechain":true'; } > "$TMP/tr/T1.jsonl"
+# at MM:SS is a timestamp field, up MM:SS a prompt with one, treat ID FILE MM:SS...
+# the log lines of a treat session, one per reminder.
+at() { printf ',"timestamp":"2026-12-08T00:%s.500Z"' "$1"; }
+up() { printf '{"type":"user","message":{"content":"question"}%s}\n' "$(at "$1")"; }
+treat() { local id=$1 f=$2 t; shift 2; for t; do printf '{"ts":"2026-12-08T00:%sZ","session_id":"%s","arm":"treat","transcript_path":"%s"}\n' "$t" "$id" "$f"; done; }
+{ up 00:00; a a 100 "$(at 00:05)"; a a 100 "$(at 00:05)"; echo '{"type":"user","message":{"content":[{"type":"tool_result"}]}}'
+  up 01:00; a b 50 "$(at 01:05)"; a c 30 "$(at 01:10)"; a z 999 ',"isSidechain":true'; } > "$TMP/tr/T1.jsonl"
 { echo "$u"; a d 300; } > "$TMP/tr/C1.jsonl"
 X="$H/.codex/sessions/2026/12/08/rollout-2026-12-08T00-00-00-X1.jsonl"
 { echo '{"type":"session_meta","payload":{"id":"X1"}}'
   echo '{"type":"token_usage_record","payload":{"thread_id":"X1","turn_id":"t1","usage":{"output_tokens":40}}}'
   echo '{"type":"token_usage_record","payload":{"thread_id":"X1","turn_id":"t1","usage":{"output_tokens":60}}}'
   echo '{"type":"token_usage_record","payload":{"thread_id":"SUB","turn_id":"t9","usage":{"output_tokens":7}}}'; } > "$X"
-{ printf '{"ts":"2026-12-08T00:00:00Z","session_id":"T1","arm":"treat","transcript_path":"%s"}\n' "$TMP/tr/T1.jsonl"
+{ treat T1 "$TMP/tr/T1.jsonl" 00:00 01:00
   printf '{"ts":"2026-12-08T00:00:00Z","session_id":"C1","arm":"control","transcript_path":"%s"}\n' "$TMP/tr/C1.jsonl"
   echo '{"ts":"2026-12-08T00:00:00Z","session_id":"X1","arm":"control","transcript_path":null}'
   echo '{"ts":"2026-12-07T00:00:00Z","session_id":"M1","arm":"treat"}'
@@ -161,6 +166,11 @@ check "claude treat: 2 turns"           '[ "$(sj .agents.claude.treat.turns)" = 
 check "claude control: cost/turn 300"   '[ "$(sj .agents.claude.control.cost_per_turn_median)" = 300 ]'
 check "claude net saving 206"           '[ "$(sj .agents.claude.net_saving_per_turn)" = 206 ]'
 check "codex found by file name, subagent dropped" '[ "$(sj .agents.codex.control.output_per_turn_median)" = 100 ]'
+# Q1: T1 with a message sent mid-turn at 01:07, so one more reminder read by one
+# call (10 * 2 / 5 = 4), and one at 02:00 no call ever read: 12.6 over 2 turns.
+treat Q1 "$TMP/tr/T1.jsonl" 00:00 01:00 01:07 02:00 > "$TMP/abq.jsonl"
+check "a reminder per log line, not per turn; none billed without a call" \
+      '[ "$(HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/abq.jsonl" --line-tokens 10 --json | jq -c "[.agents.claude.treat | .turns, .overhead_per_turn_median]")" = "[2,6.3]" ]'
 check "session with both arms skipped"  '[ "$(sj .skipped.both_arms)" = 1 ]'
 check "few sessions: not enough"        '[ "$(sj .agents.claude.enough)" = false ]'
 stats --since 2026-12-09 --json > "$TMP/stats.json"
@@ -174,19 +184,19 @@ check "--write-cache writes the JSON, prints only the path" \
 # Ten sessions a group: T1 and C1 copied, the same numbers in each.
 for i in $(seq 1 10); do
     cp "$TMP/tr/T1.jsonl" "$TMP/tr/T1-$i.jsonl"; cp "$TMP/tr/C1.jsonl" "$TMP/tr/C1-$i.jsonl"
-    printf '{"ts":"2026-12-08T00:00:00Z","session_id":"T1-%d","arm":"treat","transcript_path":"%s"}\n' "$i" "$TMP/tr/T1-$i.jsonl"
+    treat "T1-$i" "$TMP/tr/T1-$i.jsonl" 00:00 01:00
     printf '{"ts":"2026-12-08T00:00:00Z","session_id":"C1-%d","arm":"control","transcript_path":"%s"}\n' "$i" "$TMP/tr/C1-$i.jsonl"
 done > "$TMP/ab.jsonl"
 stats --json > "$TMP/stats.json"
 # 94.3 against 300 a turn: the reminder's arm costs 69 % less.
 check "enough data: the label shows the change and its interval" '[ "$(sj .hud)" = "brev: −69% tokens" ]'
-# Control half 300, half 90 a turn: the interval spans 0, no difference shown.
+# Control half 300, half 90 a turn: median 195 against 94, but the interval spans 0.
 for i in $(seq 1 5); do
     printf '{"ts":"2026-12-08T00:00:00Z","session_id":"C1-%d","arm":"control","transcript_path":"%s"}\n' "$i" "$TMP/tr/T1-$i.jsonl"
 done > "$TMP/ab2.jsonl"
 grep -v '"C1-[1-5]"' "$TMP/ab.jsonl" >> "$TMP/ab2.jsonl"
 HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab2.jsonl" --line-tokens 10 --json > "$TMP/stats.json"
-check "interval spans 0: the label says no effect" '[ "$(sj .hud)" = "brev: no effect" ]'
+check "interval spans 0: the estimate, marked not proven" '[ "$(sj .hud)" = "brev: −52% tokens, not proven yet" ]'
 
 echo "── brevity-stats --hud-line ──"
 hs="$TMP/hs"; mkdir -p "$hs"
@@ -195,7 +205,7 @@ hud() { printf '{"session_id":"%s","transcript_path":"%s"}' "$1" "${2:-}" | hudr
 # Wait until a background rebuild has written FILE (up to 3 s).
 settle() { for _ in $(seq 1 30); do [ -s "$1" ] && [ ! -e "${1%.json}.refreshing" ] && return 0; sleep 0.1; done; return 1; }
 check "no A/B log: prints nothing" '[ -z "$(hud T1)" ]'
-printf '{"ts":"2026-12-08T00:00:00Z","session_id":"T1","arm":"treat","transcript_path":"%s"}\n' "$TMP/tr/T1.jsonl" > "$hs/ab.jsonl"
+treat T1 "$TMP/tr/T1.jsonl" 00:00 01:00 > "$hs/ab.jsonl"
 printf '{"agents":{"claude":{"enough":false,"control":{"sessions":0},"treat":{"sessions":1}}}}\n' > "$hs/stats.json"
 check "first redraw: the count only, this session computes in the background" '[ "$(hud T1)" = "brev: collecting 1/20" ]'
 settle "$hs/hud/T1.json"
@@ -209,7 +219,7 @@ printf '{"agents":{"claude":{"enough":true,"ci95":[-4500,-3400],"net_saving_per_
 check "enough data: result, this session, the reference" \
       '[ "$(hud T1)" = "2 turns · brev: +70% tokens · this ses: 94/turn, without rem: 5.6k" ]'
 printf '{"agents":{"claude":{"enough":true,"ci95":[17,280],"net_saving_per_turn":150,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
-check "an interval of 0.3..5 % is an effect, not \"no effect\"" '[ "$(printf "{}" | hudraw)" = "brev: −3% tokens" ]'
+check "an interval of 0.3..5 % is proven" '[ "$(printf "{}" | hudraw)" = "brev: −3% tokens" ]'
 printf '{"agents":{"claude":{"enough":true,"ci95":[5,40],"net_saving_per_turn":20,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
 check "under 1 %: one decimal, never 0%" '[ "$(printf "{}" | hudraw)" = "brev: −0.4% tokens" ]'
 a e 5000 >> "$TMP/tr/T1.jsonl"

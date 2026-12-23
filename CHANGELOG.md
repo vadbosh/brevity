@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.7 — 2026-12-23
+
+- **The status line says "not proven yet", not "no effect".** When the 95%
+  interval included 0, `brev: no effect` hid the estimate and claimed more
+  than the data shows. The label is now `brev: −52% tokens, not proven yet`.
+- **The reminder's price counts every reminder.** It was counted once per
+  turn, but the hook also fires on a message sent while the assistant works
+  and on a background task's notification: one session had 47 turns and 80
+  reminders. `brevity-stats` now takes one reminder per line of `ab.jsonl`. On
+  this machine the price rose from 52 to 73 tokens a turn, and the estimated
+  saving fell from 52% to 51%.
+
 ## 0.4.6 — 2026-12-13
 
 - **The control group fills faster.** At 20% the control group had 3 sessions
