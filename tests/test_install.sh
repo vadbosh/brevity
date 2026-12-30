@@ -164,7 +164,8 @@ check "claude treat: output/turn 90"    '[ "$(sj .agents.claude.treat.output_per
 check "claude treat: overhead/turn 4.3" '[ "$(sj .agents.claude.treat.overhead_per_turn_median)" = 4.3 ]'
 check "claude treat: 2 turns"           '[ "$(sj .agents.claude.treat.turns)" = 2 ]'
 check "claude control: cost/turn 300"   '[ "$(sj .agents.claude.control.cost_per_turn_median)" = 300 ]'
-check "claude net saving 206"           '[ "$(sj .agents.claude.net_saving_per_turn)" = 206 ]'
+# T1 costs 94.3 a turn, C1 300: 1 - 94.3 / 300 = 68.6 %.
+check "claude net saving 68.6 %"        '[ "$(sj .agents.claude.net_saving_pct)" = 68.6 ]'
 check "codex found by file name, subagent dropped" '[ "$(sj .agents.codex.control.output_per_turn_median)" = 100 ]'
 # Q1: T1 with a message sent mid-turn at 01:07, so one more reminder read by one
 # call (10 * 2 / 5 = 4), and one at 02:00 no call ever read: 12.6 over 2 turns.
@@ -175,7 +176,7 @@ check "session with both arms skipped"  '[ "$(sj .skipped.both_arms)" = 1 ]'
 check "few sessions: not enough"        '[ "$(sj .agents.claude.enough)" = false ]'
 stats --since 2026-12-09 --json > "$TMP/stats.json"
 check "--since filters sessions out"    '[ "$(sj ".agents | length")" = 0 ]'
-check "text report names the arms"     'stats | grep -q "net saving: 206 tokens/turn"'
+check "text report names the arms"     'stats | grep -q "net saving: 68.6 %"'
 stats --json > "$TMP/stats.json"
 check "the label counts sessions while data is short" '[ "$(sj .hud)" = "brev: collecting 2/20" ]'
 stats --write-cache "$TMP/cache/stats.json" > "$TMP/out"
@@ -190,13 +191,34 @@ done > "$TMP/ab.jsonl"
 stats --json > "$TMP/stats.json"
 # 94.3 against 300 a turn: the reminder's arm costs 69 % less.
 check "enough data: the label shows the change and its interval" '[ "$(sj .hud)" = "brev: −69%" ]'
-# Control half 300, half 90 a turn: median 195 against 94, but the interval spans 0.
+# Control half 300, half 90 a turn: 164 on the log scale against 94.3, chance p > 0.01.
 for i in $(seq 1 5); do
     printf '{"ts":"2026-12-08T00:00:00Z","session_id":"C1-%d","arm":"control","transcript_path":"%s"}\n' "$i" "$TMP/tr/T1-$i.jsonl"
 done > "$TMP/ab2.jsonl"
 grep -v '"C1-[1-5]"' "$TMP/ab.jsonl" >> "$TMP/ab2.jsonl"
 HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab2.jsonl" --line-tokens 10 --json > "$TMP/stats.json"
-check "interval spans 0: the estimate, marked not proven" '[ "$(sj .hud)" = "brev: −52%?" ]'
+check "p over 0.01: the estimate, marked not proven" '[ "$(sj .hud)" = "brev: −43%?" ] && [ "$(sj .agents.claude.proven)" = false ]'
+
+echo "── brevity-stats: like with like ──"
+# Scripted runs are left out; a session is compared only with the same model
+# and length. S1: claude -p. L1: 10 turns, no control of that length. O1: another
+# model. X2: codex exec.
+ep() { printf '{"type":"user","entrypoint":"%s","message":{"content":"question"}}\n' "$1"; }
+{ ep sdk-cli; a s1 1; } > "$TMP/tr/S1.jsonl"
+{ ep cli; a i1 300; } > "$TMP/tr/I1.jsonl"
+for i in $(seq 1 10); do echo "$u"; a "l$i" 5; done > "$TMP/tr/L1.jsonl"
+{ echo "$u"; a o1 5 | sed 's/"model":"m"/"model":"other"/'; } > "$TMP/tr/O1.jsonl"
+{ echo '{"type":"session_meta","payload":{"id":"X2","source":"exec"}}'
+  echo '{"type":"token_usage_record","payload":{"thread_id":"X2","turn_id":"t1","usage":{"output_tokens":9}}}'; } > "$TMP/tr/X2.jsonl"
+{ treat T1 "$TMP/tr/T1.jsonl" 00:00 01:00; treat L1 "$TMP/tr/L1.jsonl" 00:00; treat O1 "$TMP/tr/O1.jsonl" 00:00
+  treat S1 "$TMP/tr/S1.jsonl" 00:00; treat X2 "$TMP/tr/X2.jsonl" 00:00
+  treat I1 "$TMP/tr/I1.jsonl" 00:00 | sed 's/"treat"/"control"/'; } > "$TMP/ab5.jsonl"
+HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab5.jsonl" --line-tokens 10 --json > "$TMP/stats.json"
+check "claude -p and codex exec are skipped as scripted" '[ "$(sj .skipped.scripted)" = 2 ] && [ "$(sj ".agents | keys | join(\",\")")" = claude ]'
+check "only the same model and length are compared" \
+      '[ "$(sj ".agents.claude | [.treat.sessions, .compared.control, .compared.treat] | join(\" \")")" = "3 1 1" ]'
+check "one group, and its saving is the result" \
+      '[ "$(sj ".agents.claude | [(.groups | length), (.groups[0].saving_pct == .net_saving_pct)] | join(\" \")")" = "1 true" ]'
 
 echo "── brevity-stats --hud-line ──"
 hs="$TMP/hs"; mkdir -p "$hs"
@@ -206,7 +228,7 @@ hud() { printf '{"session_id":"%s","transcript_path":"%s"}' "$1" "${2:-}" | hudr
 settle() { for _ in $(seq 1 30); do [ -s "$1" ] && [ ! -e "${1%.json}.refreshing" ] && return 0; sleep 0.1; done; return 1; }
 check "no A/B log: prints nothing" '[ -z "$(hud T1)" ]'
 treat T1 "$TMP/tr/T1.jsonl" 00:00 01:00 > "$hs/ab.jsonl"
-printf '{"agents":{"claude":{"enough":false,"control":{"sessions":0},"treat":{"sessions":1}}}}\n' > "$hs/stats.json"
+printf '{"agents":{"claude":{"enough":false,"compared":{"control":0,"treat":1}}}}\n' > "$hs/stats.json"
 check "first redraw: the count only, this session computes in the background" '[ "$(hud T1)" = "brev: collecting 1/20" ]'
 settle "$hs/hud/T1.json"
 # T1: 90 output + 4.3 reminder a turn.
@@ -215,12 +237,12 @@ check "next redraw: turns and this session" \
 hud NOPE >/dev/null; settle "$hs/hud/NOPE.json"
 check "a session not in the log: the count only, and the miss is cached" \
       '[ "$(hud NOPE)" = "brev: collecting 1/20" ] && [ "$(jq -r .cost "$hs/hud/NOPE.json")" = null ]'
-printf '{"agents":{"claude":{"enough":true,"ci95":[-4500,-3400],"net_saving_per_turn":-3920,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
+printf '{"agents":{"claude":{"enough":true,"net_saving_pct":-70.2,"proven":true}}}\n' > "$hs/stats.json"
 check "enough data: this session, then the result" \
       '[ "$(hud T1)" = "2 turns · last: 80 · avg: 94/turn · brev: +70%" ]'
-printf '{"agents":{"claude":{"enough":true,"ci95":[17,280],"net_saving_per_turn":150,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
-check "an interval of 0.3..5 % is proven" '[ "$(printf "{}" | hudraw)" = "brev: −3%" ]'
-printf '{"agents":{"claude":{"enough":true,"ci95":[5,40],"net_saving_per_turn":20,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
+printf '{"agents":{"claude":{"enough":true,"net_saving_pct":2.7,"proven":true}}}\n' > "$hs/stats.json"
+check "proven: a whole percent, no question mark" '[ "$(printf "{}" | hudraw)" = "brev: −3%" ]'
+printf '{"agents":{"claude":{"enough":true,"net_saving_pct":0.4,"proven":true}}}\n' > "$hs/stats.json"
 check "under 1 %: one decimal, never 0%" '[ "$(printf "{}" | hudraw)" = "brev: −0.4%" ]'
 a e 5000 >> "$TMP/tr/T1.jsonl"
 # The appended message e (5000) joins turn 2: 80 + 5000, read live.
@@ -233,13 +255,14 @@ check "a last turn that does not fit in the tail: the cached number" \
 check "a transcript that is gone: the cached number" \
       '[ "$(hud T1 /nonexistent.jsonl | cut -d" " -f1-5)" = "2 turns · last: 80" ]'
 check "this session is cached for a minute" '[ "$(hud T1 | sed "s/ · last.*//")" = "2 turns" ] && [ "$(jq -r .turns "$hs/hud/T1.json")" = 2 ]'
-check "a fresh cache is not refreshed" '[ ! -e "$hs/stats.refreshing" ] && [ "$(jq -r .agents.claude.control.cost_per_turn_median "$hs/stats.json")" = 5600 ]'
+check "a fresh cache is not refreshed" '[ ! -e "$hs/stats.refreshing" ] && [ "$(jq -r .agents.claude.net_saving_pct "$hs/stats.json")" = 0.4 ]'
 touch -d '7 hours ago' "$hs/stats.json"
 hud T1 >/dev/null; settle "$hs/stats.json"
-check "a stale cache is rebuilt in the background" '[ "$(jq -r .hud "$hs/stats.json")" = "brev: collecting 1/20" ]'
+# T1 alone: no control session to compare it with, so 0 of 20.
+check "a stale cache is rebuilt in the background" '[ "$(jq -r .hud "$hs/stats.json")" = "brev: collecting 0/20" ]'
 touch -d '7 hours ago' "$hs/stats.json"; touch "$hs/stats.refreshing"
 hud T1 >/dev/null; sleep 0.5
-check "a rebuild in flight is not started twice" '[ "$(jq -r .hud "$hs/stats.json")" = "brev: collecting 1/20" ] && [ "$(( $(date +%s) - $(stat -c %Y "$hs/stats.json") ))" -ge 3600 ]'
+check "a rebuild in flight is not started twice" '[ "$(jq -r .hud "$hs/stats.json")" = "brev: collecting 0/20" ] && [ "$(( $(date +%s) - $(stat -c %Y "$hs/stats.json") ))" -ge 3600 ]'
 rm "$hs/stats.refreshing"
 printf '{"error":"PermissionError: x"}\n' > "$hs/stats.json"
 check "a failed rebuild shows, and waits out its TTL" '[ "$(printf "{}" | hudraw)" = "brev: stats error" ] && [ ! -e "$hs/stats.refreshing" ]'

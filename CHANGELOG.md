@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.0 — 2026-12-30
+
+- **The report compares like with like.** The old percentage compared the
+  medians of all sessions. Of 56 sessions with the reminder, 28 were scripted
+  one-turn runs, mostly on Haiku, against 5 of 14 without it. So
+  part of the 45% was the mix of jobs. Now scripted sessions are left out
+  (`entrypoint: sdk-*`, `codex exec`), and the groups are compared inside the
+  same model and length (under 10 turns, 10 and more), on ratios of cost.
+- **"Proven" is a permutation test, p < 0.01**, not an interval without 0. The
+  `?` in the status line follows it. `brev: collecting N/20` counts compared
+  sessions only, so it can go back from a percentage to a count.
+- The JSON has `compared`, `groups`, `p` and `proven`. `ci95` and
+  `net_saving_per_turn` are gone: the saving is a ratio now.
+
 ## 0.4.8 — 2026-12-30
 
 - **The status line leads with the current session.** It is now

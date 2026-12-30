@@ -25,14 +25,27 @@ independent. Per session:
                 writes them again (more).
   cost/turn     output/turn + overhead/turn
 
-Net saving = median cost/turn of control - median cost/turn of treat, with a
-95 % bootstrap interval over sessions. Claude Code and Codex are reported
-apart: their tokenizers and prices differ.
+Scripted sessions (`claude -p`, the SDK, `codex exec`) are left out: one short
+job each, mostly on a small model, and by chance they fell mostly into one arm.
+With them the report compared a mix of jobs, not the reminder.
+
+Net saving compares like with like: the arms are compared inside groups of the
+same model and length (under LONG turns, or LONG and more), then the groups are
+averaged, weighted by their sessions. A session whose group has no session of
+the other arm is not compared. Costs are compared as ratios (mean of the
+logarithms), so one heavy session does not decide the result. Two measures of
+chance: a 95 % bootstrap interval, and p, the share of random re-deals of the
+arms inside the groups that give a difference at least as large. The saving
+counts as proven at p < PROVEN_P, stricter than the usual 0.05, because the
+report is looked at many times while the data grows.
+
+Claude Code and Codex are reported apart: their tokenizers and prices differ.
 
 What it does not measure: the rule file. rules/brevity.md is loaded in both
 arms, so this is the effect of the per-prompt reminder on top of the rule.
-The task mix is the same in both arms only on average; a few heavy sessions
-move a median of a dozen. Below MIN_SESSIONS per arm the report says so.
+Length is known only after the session, so a reminder that changed how many
+turns a session takes would blur the groups. Below MIN_SESSIONS compared
+sessions per arm the report says there is not enough data.
 
 Defaults, from Anthropic's prompt-caching price table: output costs 5x input;
 a 1-hour cache write (Claude Code's TTL) 2x; a cache read 0.1x (0.05x on
@@ -55,9 +68,9 @@ Usage:
 The "hud" label is the A/B result, the same in every session:
   brev: collecting 7/20     collecting: sessions towards MIN_SESSIONS per group
   brev: −12%                the cost of a turn with the reminder, against
-                            without; the 95 % interval does not include 0
-  brev: −45%?               the interval includes 0: the difference may be
-                            chance. Not the same as "no effect"
+                            without; proven, p < PROVEN_P
+  brev: −45%?               not proven: the difference may be chance. Not the
+                            same as "no effect"
   brev: stats error         the last rebuild failed; stats.json has the error
 A status line must not parse a whole transcript on a redraw: --hud-line reads
 caches, starts their rebuilds in the background, and reads at most the last
@@ -68,6 +81,7 @@ import bisect
 import datetime as dt
 import fcntl
 import json
+import math
 import os
 import random
 import re
@@ -82,7 +96,9 @@ HOME = Path.home()
 STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "brevity"
 NUDGE = Path(__file__).resolve().parent / "brevity-nudge"
 MIN_SESSIONS = 10
-BOOT = 2000
+LONG = 10               # turns; sessions are compared under and over it apart
+BOOT = 2000             # resamples for the interval, and re-deals for p
+PROVEN_P = 0.01
 CACHE_TTL = 15 * 60     # the full report, refreshed in the background
 CUTOFF_SLACK = 60       # seconds between a prompt in the transcript and in the log
 SESSION_TTL = 60        # one session's cost per turn, for the status line
@@ -151,6 +167,17 @@ def lines(path, tail=0):
 def is_codex(path):
     for r in lines(path):
         return r.get("type") == "session_meta"
+    return False
+
+
+def is_scripted(path, agent):
+    """Started by a script, not by a person at the prompt."""
+    for r in lines(path):
+        if agent == "codex":
+            p = r.get("payload")
+            return isinstance(p, dict) and p.get("source") == "exec"
+        if isinstance(r.get("entrypoint"), str):
+            return r["entrypoint"].startswith("sdk")
     return False
 
 
@@ -267,11 +294,46 @@ def overhead(prompts, calls, a):
     return total
 
 
-def boot_ci(ctrl, treat, rng):
-    diffs = sorted(
-        statistics.median(rng.choices(ctrl, k=len(ctrl))) - statistics.median(rng.choices(treat, k=len(treat)))
-        for _ in range(BOOT))
-    return diffs[int(BOOT * 0.025)], diffs[int(BOOT * 0.975) - 1]
+def groups(rows):
+    """Sessions of the same model and length that have both arms:
+    {(model, long): (control costs, treat costs)}, costs as logarithms."""
+    g = defaultdict(lambda: ([], []))
+    for r in rows:
+        g[(r["model"] or "unknown", r["turns"] >= LONG)][r["arm"] == "treat"].append(
+            math.log(max(r["cost_per_turn"], 1)))
+    return {k: v for k, v in sorted(g.items()) if v[0] and v[1]}
+
+
+def log_ratio(pairs):
+    """Treat against control, averaged over the groups; < 0 is a cheaper turn."""
+    total = weight = 0.0
+    for c, t in pairs:
+        w = len(c) * len(t) / (len(c) + len(t))
+        total += w * (statistics.fmean(t) - statistics.fmean(c))
+        weight += w
+    return total / weight
+
+
+def saving(d):
+    return round(100 * (1 - math.exp(d)), 1)
+
+
+def compare(pairs, rng):
+    d = log_ratio(pairs)
+    boot = sorted(log_ratio([(rng.choices(c, k=len(c)), rng.choices(t, k=len(t))) for c, t in pairs])
+                  for _ in range(BOOT))
+    hits = 0
+    for _ in range(BOOT):
+        dealt = []
+        for c, t in pairs:
+            both = c + t
+            rng.shuffle(both)
+            dealt.append((both[:len(c)], both[len(c):]))
+        hits += abs(log_ratio(dealt)) >= abs(d) - 1e-9
+    p = (hits + 1) / (BOOT + 1)
+    return {"net_saving_pct": saving(d),
+            "ci95_pct": [saving(boot[int(BOOT * 0.975) - 1]), saving(boot[int(BOOT * 0.025)])],
+            "p": round(p, 4), "proven": p < PROVEN_P}
 
 
 def summarise(rows, a):
@@ -286,17 +348,15 @@ def summarise(rows, a):
             "overhead_per_turn_median": round(statistics.median([r["overhead_per_turn"] for r in rs]), 1) if rs else None,
             "cost_per_turn_median": round(statistics.median([r["cost_per_turn"] for r in rs])) if rs else None,
         }
-    c = [r["cost_per_turn"] for r in rows if r["arm"] == "control"]
-    t = [r["cost_per_turn"] for r in rows if r["arm"] == "treat"]
-    if c and t:
-        net = statistics.median(c) - statistics.median(t)
-        lo, hi = boot_ci(c, t, random.Random(0))
-        base = statistics.median(c)
-        out["net_saving_per_turn"] = round(net)
-        out["net_saving_pct"] = round(100 * net / base) if base else None
-        out["ci95"] = [round(lo), round(hi)]
-        out["ci95_pct"] = [round(100 * lo / base), round(100 * hi / base)] if base else None
-    out["enough"] = len(c) >= MIN_SESSIONS and len(t) >= MIN_SESSIONS
+    g = groups(rows)
+    out["groups"] = [{"model": m, "turns": f"{LONG}+" if long else f"<{LONG}",
+                      "control": len(c), "treat": len(t), "saving_pct": saving(log_ratio([(c, t)]))}
+                     for (m, long), (c, t) in g.items()]
+    out["compared"] = {"control": sum(len(c) for c, _ in g.values()),
+                       "treat": sum(len(t) for _, t in g.values())}
+    if g:
+        out.update(compare(list(g.values()), random.Random(0)))
+    out["enough"] = min(out["compared"].values()) >= MIN_SESSIONS
     return out
 
 
@@ -328,13 +388,21 @@ def report(res, a):
             x = s[arm]
             print(f"  {arm:8} {x['sessions']:>8} {x['turns']:>6} {fmt(x['output_per_turn_median']):>12} "
                   f"{fmt(x['overhead_per_turn_median']):>14} {fmt(x['cost_per_turn_median']):>10}")
-        if "net_saving_per_turn" in s:
-            print(f"  net saving: {s['net_saving_per_turn']} tokens/turn ({s['net_saving_pct']} %), "
-                  f"95 % CI {s['ci95'][0]}..{s['ci95'][1]} ({s['ci95_pct'][0]}..{s['ci95_pct'][1]} %)")
-        else:
-            print("  net saving: needs sessions in both arms")
+        if not s["groups"]:
+            print("  net saving: needs sessions of the same model and length in both arms")
+            continue
+        print("  compared, same model and length:")
+        for x in s["groups"]:
+            print(f"    {x['model']}, {x['turns']} turns: control {x['control']}, treat {x['treat']}, "
+                  f"saving {x['saving_pct']} %")
+        lo, hi = s["ci95_pct"]
+        print(f"  net saving: {s['net_saving_pct']} %, 95 % CI {lo}..{hi} %, p = {s['p']}")
         if not s["enough"]:
-            print(f"  not enough data: fewer than {MIN_SESSIONS} sessions in an arm — no conclusion yet")
+            print(f"  not enough data: fewer than {MIN_SESSIONS} compared sessions in an arm — no conclusion yet")
+        elif s["proven"]:
+            print(f"  proven: p < {PROVEN_P}")
+        else:
+            print(f"  not proven yet: the difference may be chance (proven at p < {PROVEN_P})")
 
 
 def fmt(v):
@@ -351,21 +419,14 @@ def hud_label(res):
         return "brev: stats error"
     agents = res.get("agents")
     s = agents.get("claude") if isinstance(agents, dict) else None
-    c = s["control"]["sessions"] if s else 0
-    t = s["treat"]["sessions"] if s else 0
-    if not s or not s["enough"] or s.get("ci95") is None:
-        # Progress towards MIN_SESSIONS in each group.
-        done = min(c, MIN_SESSIONS) + min(t, MIN_SESSIONS)
+    if not s or not s.get("enough") or s.get("net_saving_pct") is None:
+        # Progress towards MIN_SESSIONS compared sessions in each arm.
+        n = (s or {}).get("compared") or {}
+        done = sum(min(n.get(arm, 0), MIN_SESSIONS) for arm in ("control", "treat"))
         return f"brev: collecting {done}/{2 * MIN_SESSIONS}"
     # Saving > 0 means a cheaper turn; the label shows the change of cost.
-    base = s["control"]["cost_per_turn_median"]
-    pct = -100 * s["net_saving_per_turn"] / base if base else 0
-    if pct and abs(pct) < 1:
-        shown = round(pct, 1) or (0.1 if pct > 0 else -0.1)
-    else:
-        shown = round(pct)
-    lo, hi = s["ci95"]  # tokens, not the rounded percentages
-    return f"brev: {signed(shown)}%{'?' if lo <= 0 <= hi else ''}"
+    pct = -s["net_saving_pct"]
+    return f"brev: {signed(pct if abs(pct) < 1 else round(pct))}%{'' if s.get('proven') else '?'}"
 
 
 def write_cache(res, path):
@@ -383,6 +444,8 @@ def session_row(sid, s, a):
     if path is None:
         return "no_transcript"
     agent = "codex" if is_codex(path) else "claude"
+    if is_scripted(path, agent):
+        return "scripted"
     # The hook logs a prompt a moment after the transcript records it.
     first = parse_ts(s["first"])
     cutoff = first - dt.timedelta(seconds=CUTOFF_SLACK) if first else None
@@ -400,7 +463,7 @@ def session_row(sid, s, a):
 
 
 def compute(a):
-    skipped = Counter(both_arms=0, no_transcript=0, no_turns=0, unreadable=0)
+    skipped = Counter(both_arms=0, no_transcript=0, no_turns=0, scripted=0, unreadable=0)
     rows = defaultdict(list)
     for sid, s in read_log(a.log, a.since).items():
         try:

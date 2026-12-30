@@ -147,8 +147,19 @@ These prices apply to every assistant in one run. For Codex models, run
 `--agent codex` with their own `--io-ratio` and `--cache-read`, and
 `--cache-write 1`: Codex has no cache-write premium.
 
-The result is the net saving per turn with a 95% confidence interval. When a
-group has fewer than 10 sessions, the report says there is not enough data.
+The result is the net saving per turn, comparing like with like:
+
+- scripted sessions (`claude -p`, the SDK, `codex exec`) are left out;
+- the two groups are compared inside sessions of the same model and the same
+  length, under 10 turns or 10 and more, and the results are averaged. A
+  session without a counterpart in the other group is not compared.
+
+The report gives a 95% interval and `p`, the chance of such a difference if the
+reminder did nothing. The saving counts as proven at `p` under 0.01. The limit
+is stricter than the usual 0.05, because the report is read many times while
+the data grows. When a group has fewer than 10 compared sessions, the report
+says there is not enough data.
+
 A session counts only when its transcript has at least one answered prompt.
 A session closed before the first answer is not counted, so the count grows
 slower than the number of sessions started. A resumed session counts only the
@@ -172,11 +183,11 @@ The first three parts are about the current session:
 
 - `brev: −12%` — with the reminder, one turn costs 12% fewer tokens than
   without it, the reminder's own price included. This is the saving.
-- `brev: −45%?` — an estimate whose 95% interval includes 0: the difference may
-  be chance. It does not mean that there is no effect. The `?` goes away by
-  itself when the interval no longer includes 0.
-- `brev: collecting 7/20` — the data is short: 10 sessions are needed in each
-  group.
+- `brev: −45%?` — an estimate that is not proven: the difference may be chance.
+  It does not mean that there is no effect. The `?` goes away by itself when
+  `p` falls under 0.01.
+- `brev: collecting 7/20` — the data is short: 10 compared sessions are needed
+  in each group.
 
 One session cannot show a saving, because the same session without the
 reminder does not exist.
