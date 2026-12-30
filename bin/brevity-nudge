@@ -13,14 +13,19 @@
 #
 # A/B test. In hook mode, some sessions are the control arm: the hook prints
 # nothing for them, for the whole session. A new session's arm is a hash of
-# session_id: control below CONTROL_PCT_RAMP (50 %) while the log holds fewer
-# than CONTROL_MIN (10) control sessions, below CONTROL_PCT (20 %) after —
-# at 20 % alone the control group took weeks to fill. A session already in
-# the log keeps its logged arm, so crossing the threshold never moves a
-# session between arms. Each prompt with a session_id is logged
-# to $XDG_STATE_HOME/brevity/ab.jsonl (session, arm, transcript path), and
-# bin/brevity-stats compares the arms from the transcripts. The test measures
-# the reminder only: rules/brevity.md is loaded in both arms.
+# session_id: control below CONTROL_PCT_RAMP (50 %) while there are fewer than
+# CONTROL_MIN (10) control sessions, below CONTROL_PCT (20 %) after — at 20 %
+# alone the control group took weeks to fill. The count is the sessions
+# brevity-stats really compares, from its stats.json; without that file, the
+# control sessions in the log. A session already in the log keeps its logged
+# arm, so crossing the threshold never moves a session between arms. Each
+# prompt with a session_id is logged to $XDG_STATE_HOME/brevity/ab.jsonl
+# (session, arm, transcript path), and bin/brevity-stats compares the arms
+# from the transcripts. The test measures the reminder only: rules/brevity.md
+# is loaded in both arms.
+# A scripted session (claude -p, the SDK, codex exec) gets the line and is not
+# part of the test: brevity-stats does not compare it, and it used to take
+# places in the control group.
 # BREVITY_AB=off turns the test off: every session gets the line, nothing is
 # logged. --text (Opencode, the benchmarks) is never part of the test.
 #
@@ -42,6 +47,33 @@ fi
 payload=''
 [ -t 0 ] || payload="$(cat)"
 
+# Started by a script, not by a person at the prompt. Codex says so in the first
+# line of its transcript. Claude Code says so in the environment; that is read
+# second, because a Codex started from Claude Code inherits the variable.
+scripted() {
+  local t src=''
+  t="$(jq -rn 'input | objects | .transcript_path | strings' <<<"$payload" 2>/dev/null | head -1 || true)"
+  if [ -n "$t" ] && [ -f "$t" ]; then
+    src="$(head -n 1 "$t" 2>/dev/null | jq -r 'select(.type == "session_meta") | .payload.source | if type == "string" then . else "other" end' 2>/dev/null || true)"
+  fi
+  if [ -n "$src" ]; then
+    [ "$src" = exec ]
+  else
+    [[ "${CLAUDE_CODE_ENTRYPOINT:-}" == sdk* ]]
+  fi
+}
+
+# Control sessions so far; see the header.
+controls() {
+  local n=''
+  n="$(jq -r '.agents.claude.compared.control | numbers' "${LOG%/*}/stats.json" 2>/dev/null || true)"
+  if ! [[ "$n" =~ ^[0-9]+$ ]] && [ -f "$LOG" ]; then
+    n="$(jq -r 'select(.arm == "control") | .session_id' "$LOG" 2>/dev/null | sort -u | wc -l | tr -d ' ' || true)"
+  fi
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  printf '%s\n' "$n"
+}
+
 # The A/B test must never break the hook: any failure below leaves arm=treat.
 arm=treat
 sid=''
@@ -61,18 +93,17 @@ if [ -n "$sid" ]; then
   fi
   if [ "$prev" = control ] || [ "$prev" = treat ]; then
     arm=$prev
+  elif scripted; then
+    sid=''
   else
     pct=$CONTROL_PCT
-    n=0
-    if [ -f "$LOG" ]; then
-      n="$(jq -r 'select(.arm == "control") | .session_id' "$LOG" 2>/dev/null | sort -u | wc -l || true)"
-    fi
-    [[ "$n" =~ ^[[:space:]]*[0-9]+$ ]] || n=0
-    [ "$n" -lt "$CONTROL_MIN" ] && pct=$CONTROL_PCT_RAMP
+    [ "$(controls)" -lt "$CONTROL_MIN" ] && pct=$CONTROL_PCT_RAMP
     # sha256sum on Linux, shasum on macOS.
     h="$( { printf '%s' "$sid" | sha256sum 2>/dev/null || printf '%s' "$sid" | shasum -a 256; } | cut -c1-8 || true)"
     if [[ "$h" =~ ^[0-9a-f]{8}$ ]] && [ $((16#$h % 100)) -lt "$pct" ]; then arm=control; fi
   fi
+fi
+if [ -n "$sid" ]; then
   {
     mkdir -p "$(dirname "$LOG")" &&
       jq -cn --arg s "$sid" --arg a "$arm" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

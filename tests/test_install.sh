@@ -18,6 +18,7 @@ QUIET=0
 TMP="$(mktemp -d)"
 trap 'rm -r "$TMP"' EXIT
 export PYTHONDONTWRITEBYTECODE=1
+unset CLAUDE_CODE_ENTRYPOINT  # the hook reads it; the suite may run inside claude -p
 
 pass=0
 fail=0
@@ -128,6 +129,29 @@ check "BREVITY_AB=off: nothing logged" '[ "$(wc -l < "$S/brevity/ab.jsonl")" -eq
 check "payload that is not JSON: the line, no failure" 'echo "not json" | nudge | jq -e .hookSpecificOutput >/dev/null'
 check "--text is never control" '[ -n "$(printf "{\"session_id\":\"%s\"}" "$cid" | nudge --text)" ]'
 
+echo "── brevity-nudge: scripted sessions, the control count ──"
+S3="$TMP/state3"; B3="$S3/brevity"; mkdir -p "$B3"
+n3() { XDG_STATE_HOME="$S3" "$SRC/bin/brevity-nudge"; }
+band() { local i=$1 p; while p=$(hpct "$2-$i"); [ "$p" -lt "$3" ] || [ "$p" -ge "$4" ]; do i=$((i + 1)); done; echo "$2-$i"; }
+cs="$(band 1 c 0 20)"  # an id that is control at any percentage
+pl() { printf '{"session_id":"%s","transcript_path":"%s"}' "$1" "${2:-}"; }
+check "claude -p: the line, no log entry" \
+      '[ -n "$(pl "$cs" | CLAUDE_CODE_ENTRYPOINT=sdk-cli n3)" ] && [ ! -e "$B3/ab.jsonl" ]'
+echo '{"type":"session_meta","payload":{"id":"x","source":"exec"}}' > "$TMP/cx-exec.jsonl"
+echo '{"type":"session_meta","payload":{"id":"x","source":"cli"}}' > "$TMP/cx-cli.jsonl"
+check "codex exec: the line, no log entry" '[ -n "$(pl "$cs" "$TMP/cx-exec.jsonl" | n3)" ] && [ ! -e "$B3/ab.jsonl" ]'
+check "a Codex a person runs is in the test, whatever it inherits" \
+      '[ -z "$(pl "$cs" "$TMP/cx-cli.jsonl" | CLAUDE_CODE_ENTRYPOINT=sdk-cli n3)" ] && [ "$(wc -l < "$B3/ab.jsonl")" -eq 1 ]'
+check "a logged session stays in the test when a script resumes it" \
+      '[ -z "$(pl "$cs" | CLAUDE_CODE_ENTRYPOINT=sdk-cli n3)" ] && [ "$(wc -l < "$B3/ab.jsonl")" -eq 2 ]'
+for i in $(seq 1 12); do printf '{"ts":"2026-12-08T00:00:00Z","session_id":"old-%d","arm":"control"}\n' "$i"; done >> "$B3/ab.jsonl"
+b1="$(band 1 b 20 50)"; b2="$(band "$((${b1#b-} + 1))" b 20 50)"; b3="$(band "$((${b2#b-} + 1))" b 20 50)"
+check "12 control sessions in the log, no report: 20 %" '[ -n "$(pl "$b1" | n3)" ]'
+echo '{"agents":{"claude":{"compared":{"control":9}}}}' > "$B3/stats.json"
+check "only 9 of them compared: back to 50 %" '[ -z "$(pl "$b2" | n3)" ]'
+echo '{"agents":{"claude":{"compared":{"control":10}}}}' > "$B3/stats.json"
+check "10 compared: 20 %" '[ -n "$(pl "$b3" | n3)" ]'
+
 echo "── brevity-stats ──"
 # Known numbers. Claude treat session T1: turn 1 = message a (100, written
 # twice, as Claude Code does), turn 2 = b (50) + c (30); a tool result and a
@@ -219,6 +243,20 @@ check "only the same model and length are compared" \
       '[ "$(sj ".agents.claude | [.treat.sessions, .compared.control, .compared.treat] | join(\" \")")" = "3 1 1" ]'
 check "one group, and its saving is the result" \
       '[ "$(sj ".agents.claude | [(.groups | length), (.groups[0].saving_pct == .net_saving_pct)] | join(\" \")")" = "1 true" ]'
+
+echo "── brevity-stats: the session cache ──"
+mkdir -p "$TMP/sc"; cp "$TMP/ab5.jsonl" "$TMP/sc/ab.jsonl"
+sc() { HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/sc/ab.jsonl" --line-tokens "${1:-10}" --json | jq -S 'del(.generated_at)'; }
+sc > "$TMP/sc/1"
+check "every session with a transcript is cached" '[ "$(jq length "$TMP/sc/sessions.json")" = 6 ]'
+# A cached number that is wrong on purpose shows that the cache is read.
+jq '.T1.row.turns = 7' "$TMP/sc/sessions.json" > "$TMP/sc/x" && cp "$TMP/sc/x" "$TMP/sc/sessions.json"
+check "an unchanged transcript is not parsed again" '[ "$(sc | jq .agents.claude.treat.turns)" = "$(( $(jq .agents.claude.treat.turns "$TMP/sc/1") + 5 ))" ]'
+check "other prices recompute it" '[ "$(sc 20 | jq .agents.claude.treat.turns)" = "$(jq .agents.claude.treat.turns "$TMP/sc/1")" ]'
+sc >/dev/null; { echo "$u"; a new 5; } >> "$TMP/tr/O1.jsonl"
+check "a transcript that grew is parsed again" '[ "$(sc | jq .agents.claude.treat.turns)" = "$(( $(jq .agents.claude.treat.turns "$TMP/sc/1") + 1 ))" ]'
+echo 'broken' > "$TMP/sc/sessions.json"
+check "a broken cache is rebuilt" '[ "$(sc | jq .agents.claude.treat.sessions)" = 3 ] && [ "$(jq length "$TMP/sc/sessions.json")" = 6 ]'
 
 echo "── brevity-stats --hud-line ──"
 hs="$TMP/hs"; mkdir -p "$hs"

@@ -80,6 +80,7 @@ import argparse
 import bisect
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -431,7 +432,7 @@ def hud_label(res):
 
 def write_cache(res, path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")  # two reports may write at once
     tmp.write_text(json.dumps(res, indent=2) + "\n")
     tmp.replace(path)
 
@@ -462,18 +463,43 @@ def session_row(sid, s, a):
             "cost_per_turn": opt + oh / n, "last": turns[-1]}
 
 
+def row_key(s, path, a):
+    """What a session's numbers depend on: this script, its transcript, its
+    log lines and the prices. A change in any of them recomputes the row."""
+    me, t = Path(__file__).stat(), path.stat()
+    log = hashlib.sha256(json.dumps([sorted(s["arms"]), s["prompts"]]).encode()).hexdigest()[:16]
+    return [me.st_size, me.st_mtime_ns, str(path), t.st_size, t.st_mtime_ns, log,
+            a.line_tokens, a.io_ratio, a.cache_write, a.cache_read]
+
+
 def compute(a):
     skipped = Counter(both_arms=0, no_transcript=0, no_turns=0, scripted=0, unreadable=0)
     rows = defaultdict(list)
+    # Parsing every transcript took 14 s; most of them never change again.
+    cache = a.log.parent / "sessions.json"
+    old, new = read_json(cache), {}
     for sid, s in read_log(a.log, a.since).items():
         try:
-            r = session_row(sid, s, a)
+            path = find_transcript(sid, s["transcript"])
+            key = row_key(s, path, a) if path else None
+            hit = old.get(sid)
+            if key and isinstance(hit, dict) and hit.get("key") == key:
+                r = hit["row"]
+            else:
+                r = session_row(sid, s, a)
+            if key:
+                new[sid] = {"key": key, "row": r}
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
             r = "unreadable"  # one bad transcript must not lose the report
         if isinstance(r, str):
             skipped[r] += 1
         elif a.agent in ("all", r["agent"]):
             rows[r["agent"]].append(r)
+    if not a.since and new != old:  # --since sees only a part of the sessions
+        try:
+            write_cache(new, cache)
+        except OSError:
+            pass
     res = {"log": str(a.log), "since": a.since,
            "assumptions": {"line_tokens": a.line_tokens, "io_ratio": a.io_ratio,
                            "cache_write": a.cache_write, "cache_read": a.cache_read},

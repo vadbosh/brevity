@@ -95,13 +95,11 @@ until you trust them again with `/hooks`.
 
 ```bash
 ./release.sh check
-BREVITY_AB=off codex exec --skip-git-repo-check 'Answer only yes or no: did a hook add a reminder about brevity to this turn?'
+codex exec --skip-git-repo-check 'Answer only yes or no: did a hook add a reminder about brevity to this turn?'
 ```
 
 It works when `release.sh` prints `everything agrees on <version>` and Codex
-answers `Yes`. `BREVITY_AB=off` keeps this session out of the A/B test:
-without it, a session in the control group gets no reminder and Codex answers
-`No`.
+answers `Yes`.
 
 ## Measure it yourself
 
@@ -125,7 +123,11 @@ The benchmarks run short tasks. To see what the reminder saves in your own
 work, the hook runs an A/B test: in some sessions it prints nothing. Until the
 control group has 10 sessions, that is every second new session; after that,
 one in five. The group is chosen by a hash of the session id and kept in the
-log, so a session stays in one group from its first prompt to its last. Each prompt is logged to
+log, so a session stays in one group from its first prompt to its last.
+Scripted runs (`claude -p`, the SDK, `codex exec`) always get the reminder and
+are not part of the test.
+
+Each prompt is logged to
 `~/.local/state/brevity/ab.jsonl`: the session id, the group and the
 transcript path. The prompt text is not logged.
 
@@ -191,6 +193,10 @@ The first three parts are about the current session:
 
 One session cannot show a saving, because the same session without the
 reminder does not exist.
+
+The report keeps the numbers of each session in
+`~/.local/state/brevity/sessions.json` and parses only the transcripts that
+changed.
 
 The status line runs on every redraw, so `--hud-line` never parses a whole
 transcript. It reads the last turn from the end of the transcript, 2 MB at

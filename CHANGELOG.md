@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.1 — 2026-12-30
+
+- **Scripted runs are not part of the test.** `claude -p`, the SDK and
+  `codex exec` always get the reminder and are not logged. The report no longer
+  compared them, but they still took places in the control group, so the fast
+  filling at 50% stopped too early.
+- **The control group is counted by compared sessions**, from `stats.json`. A
+  new session goes to control at 50% again until 10 of them can be compared.
+- **The report is 8 times faster.** It keeps each session's numbers in
+  `~/.local/state/brevity/sessions.json` and parses only the transcripts that
+  changed: 1.9 s instead of 16 s on this machine.
+- The reminder text did not change.
+
 ## 0.5.0 — 2026-12-30
 
 - **The report compares like with like.** The old percentage compared the
