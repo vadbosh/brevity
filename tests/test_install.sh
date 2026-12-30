@@ -189,14 +189,14 @@ for i in $(seq 1 10); do
 done > "$TMP/ab.jsonl"
 stats --json > "$TMP/stats.json"
 # 94.3 against 300 a turn: the reminder's arm costs 69 % less.
-check "enough data: the label shows the change and its interval" '[ "$(sj .hud)" = "brev: −69% tokens" ]'
+check "enough data: the label shows the change and its interval" '[ "$(sj .hud)" = "brev: −69%" ]'
 # Control half 300, half 90 a turn: median 195 against 94, but the interval spans 0.
 for i in $(seq 1 5); do
     printf '{"ts":"2026-12-08T00:00:00Z","session_id":"C1-%d","arm":"control","transcript_path":"%s"}\n' "$i" "$TMP/tr/T1-$i.jsonl"
 done > "$TMP/ab2.jsonl"
 grep -v '"C1-[1-5]"' "$TMP/ab.jsonl" >> "$TMP/ab2.jsonl"
 HOME="$H" "$SRC/bin/brevity-stats" --log "$TMP/ab2.jsonl" --line-tokens 10 --json > "$TMP/stats.json"
-check "interval spans 0: the estimate, marked not proven" '[ "$(sj .hud)" = "brev: −52% tokens, not proven yet" ]'
+check "interval spans 0: the estimate, marked not proven" '[ "$(sj .hud)" = "brev: −52%?" ]'
 
 echo "── brevity-stats --hud-line ──"
 hs="$TMP/hs"; mkdir -p "$hs"
@@ -211,19 +211,28 @@ check "first redraw: the count only, this session computes in the background" '[
 settle "$hs/hud/T1.json"
 # T1: 90 output + 4.3 reminder a turn.
 check "next redraw: turns and this session" \
-      '[ "$(hud T1)" = "2 turns · brev: collecting 1/20 · this ses: 94/turn" ]'
+      '[ "$(hud T1)" = "2 turns · last: 80 · avg: 94/turn · brev: collecting 1/20" ]'
 hud NOPE >/dev/null; settle "$hs/hud/NOPE.json"
 check "a session not in the log: the count only, and the miss is cached" \
       '[ "$(hud NOPE)" = "brev: collecting 1/20" ] && [ "$(jq -r .cost "$hs/hud/NOPE.json")" = null ]'
 printf '{"agents":{"claude":{"enough":true,"ci95":[-4500,-3400],"net_saving_per_turn":-3920,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
-check "enough data: result, this session, the reference" \
-      '[ "$(hud T1)" = "2 turns · brev: +70% tokens · this ses: 94/turn, without rem: 5.6k" ]'
+check "enough data: this session, then the result" \
+      '[ "$(hud T1)" = "2 turns · last: 80 · avg: 94/turn · brev: +70%" ]'
 printf '{"agents":{"claude":{"enough":true,"ci95":[17,280],"net_saving_per_turn":150,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
-check "an interval of 0.3..5 % is proven" '[ "$(printf "{}" | hudraw)" = "brev: −3% tokens" ]'
+check "an interval of 0.3..5 % is proven" '[ "$(printf "{}" | hudraw)" = "brev: −3%" ]'
 printf '{"agents":{"claude":{"enough":true,"ci95":[5,40],"net_saving_per_turn":20,"control":{"sessions":10,"cost_per_turn_median":5600},"treat":{"sessions":10}}}}\n' > "$hs/stats.json"
-check "under 1 %: one decimal, never 0%" '[ "$(printf "{}" | hudraw)" = "brev: −0.4% tokens" ]'
+check "under 1 %: one decimal, never 0%" '[ "$(printf "{}" | hudraw)" = "brev: −0.4%" ]'
 a e 5000 >> "$TMP/tr/T1.jsonl"
-check "this session is cached for a minute" '[ "$(hud T1 | sed "s/ · brev.*//")" = "2 turns" ] && [ "$(jq -r .turns "$hs/hud/T1.json")" = 2 ]'
+# The appended message e (5000) joins turn 2: 80 + 5000, read live.
+check "the last turn is read live from the transcript" \
+      '[ "$(hud T1 "$TMP/tr/T1.jsonl" | cut -d" " -f1-5)" = "2 turns · last: 5.1k" ]'
+# A last turn longer than the 2 MiB tail: the cached number, not a wrong one.
+{ cat "$TMP/tr/T1.jsonl"; head -c 2200000 /dev/zero | tr '\0' x; echo; a f 7; } > "$TMP/tr/T1-long.jsonl"
+check "a last turn that does not fit in the tail: the cached number" \
+      '[ "$(hud T1 "$TMP/tr/T1-long.jsonl" | cut -d" " -f1-5)" = "2 turns · last: 80" ]'
+check "a transcript that is gone: the cached number" \
+      '[ "$(hud T1 /nonexistent.jsonl | cut -d" " -f1-5)" = "2 turns · last: 80" ]'
+check "this session is cached for a minute" '[ "$(hud T1 | sed "s/ · last.*//")" = "2 turns" ] && [ "$(jq -r .turns "$hs/hud/T1.json")" = 2 ]'
 check "a fresh cache is not refreshed" '[ ! -e "$hs/stats.refreshing" ] && [ "$(jq -r .agents.claude.control.cost_per_turn_median "$hs/stats.json")" = 5600 ]'
 touch -d '7 hours ago' "$hs/stats.json"
 hud T1 >/dev/null; settle "$hs/stats.json"

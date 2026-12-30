@@ -49,18 +49,19 @@ Usage:
   brevity-stats --write-cache        write the JSON to $XDG_STATE_HOME/brevity/stats.json,
                                      with a short "hud" label, for a status line
   brevity-stats --hud-line           one line for the Claude Code status line (its JSON on stdin):
-                                     the A/B result and this session's cost per turn
+                                     this session's turns, its last turn and its
+                                     average, then the A/B result
 
-The "hud" label is for Claude Code's status line:
+The "hud" label is the A/B result, the same in every session:
   brev: collecting 7/20     collecting: sessions towards MIN_SESSIONS per group
-  brev: −12% tokens         the cost of a turn with the reminder, against
+  brev: −12%                the cost of a turn with the reminder, against
                             without; the 95 % interval does not include 0
-  brev: −52% tokens, not proven yet
-                            the interval includes 0: the difference may be
+  brev: −45%?               the interval includes 0: the difference may be
                             chance. Not the same as "no effect"
-  brev: stats error        the last rebuild failed; stats.json has the error
-A status line must not compute anything on a redraw: --hud-line only reads
-caches and starts their rebuilds in the background.
+  brev: stats error         the last rebuild failed; stats.json has the error
+A status line must not parse a whole transcript on a redraw: --hud-line reads
+caches, starts their rebuilds in the background, and reads at most the last
+TAIL bytes of the transcript, for the last turn.
 """
 import argparse
 import bisect
@@ -86,6 +87,7 @@ CACHE_TTL = 15 * 60     # the full report, refreshed in the background
 CUTOFF_SLACK = 60       # seconds between a prompt in the transcript and in the log
 SESSION_TTL = 60        # one session's cost per turn, for the status line
 HUD_KEEP = 30 * 86400   # a session cache not rewritten for 30 days is removed
+TAIL = 2 * 1024 * 1024  # transcript bytes a redraw may read for the last turn
 SAFE_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")  # a session id fit for a file name or a glob
 
 
@@ -129,11 +131,17 @@ def find_transcript(sid, logged):
 
 # ---------------------------------------------------------------- transcripts
 
-def lines(path):
-    with open(path, encoding="utf-8", errors="replace") as f:
+def lines(path, tail=0):
+    """The transcript's JSON objects; with tail, only those in its last tail bytes."""
+    with open(path, "rb") as f:
+        if tail and f.seek(0, os.SEEK_END) > tail:
+            f.seek(-tail, os.SEEK_END)
+            f.readline()  # the cut line
+        else:
+            f.seek(0)
         for line in f:
             try:
-                r = json.loads(line)
+                r = json.loads(line.decode("utf-8", "replace"))
             except ValueError:
                 continue
             if isinstance(r, dict):
@@ -185,11 +193,11 @@ def before(r, cutoff):
     return cutoff is not None and t is not None and t < cutoff
 
 
-def turns_claude(path, cutoff=None):
+def turns_claude(path, cutoff=None, tail=0):
     """From cutoff on: output tokens per prompt, the time of each API call
     (None where the line has none), and how often each model answered."""
     turns, calls, cur, models = [], [], None, Counter()
-    for r in lines(path):
+    for r in lines(path, tail):
         if is_prompt(r):
             cur = None if before(r, cutoff) else {}
             if cur is not None:
@@ -357,8 +365,7 @@ def hud_label(res):
     else:
         shown = round(pct)
     lo, hi = s["ci95"]  # tokens, not the rounded percentages
-    unproven = ", not proven yet" if lo <= 0 <= hi else ""
-    return f"brev: {signed(shown)}% tokens{unproven}"
+    return f"brev: {signed(shown)}%{'?' if lo <= 0 <= hi else ''}"
 
 
 def write_cache(res, path):
@@ -389,7 +396,7 @@ def session_row(sid, s, a):
     return {"session_id": sid, "agent": agent, "arm": arm, "turns": n,
             "model": models.most_common(1)[0][0] if models else None,
             "output_per_turn": opt, "overhead_per_turn": oh / n,
-            "cost_per_turn": opt + oh / n}
+            "cost_per_turn": opt + oh / n, "last": turns[-1]}
 
 
 def compute(a):
@@ -416,10 +423,13 @@ def compute(a):
 
 # ---------------------------------------------------------------- status line
 #
-# --hud-line runs on every redraw, so it only reads two caches and, when one
-# is stale, starts its rebuild detached:
+# --hud-line runs on every redraw, so it reads two caches and, when one is
+# stale, starts its rebuild detached:
 #   stats.json        the full report               rebuilt after CACHE_TTL
 #   hud/<sid>.json    one session's turns, cost     rebuilt after SESSION_TTL
+# The last turn is the one number read live: a turn that ends within
+# SESSION_TTL gets no later redraw to pick up a rebuilt cache. The read is
+# bounded by TAIL, whatever the length of the transcript.
 # A ".refreshing" stamp next to each cache marks a rebuild in flight, so a
 # burst of redraws starts one process, not one each. The rebuild takes a
 # flock before any work and always writes its cache — the error too — so a
@@ -488,16 +498,27 @@ def prune_hud(state):
 
 
 def session_numbers(a, sid, transcript):
-    """{"cost", "turns"} of one session; nulls when it is not in the log."""
+    """{"cost", "turns", "last"} of one session; nulls when it is not in the log."""
+    none = {"cost": None, "turns": None, "last": None}
     s = read_log(a.log, None).get(sid)
     if s is None:
-        return {"cost": None, "turns": None}
+        return none
     if transcript:
         s["transcript"] = transcript
     r = session_row(sid, s, a)
     if isinstance(r, str):
-        return {"cost": None, "turns": None}
-    return {"cost": r["cost_per_turn"], "turns": r["turns"]}
+        return none
+    return {"cost": r["cost_per_turn"], "turns": r["turns"], "last": r["last"]}
+
+
+def last_turn(transcript):
+    """Output tokens of the newest answered turn, or None when it did not fit
+    in TAIL bytes or cannot be read."""
+    try:
+        turns, _, _ = turns_claude(transcript, tail=TAIL)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return turns[-1] if turns else None
 
 
 def read_json(path):
@@ -509,10 +530,11 @@ def read_json(path):
 
 
 def hud_line(a):
-    """The status-line line: turns, the A/B result, this session's cost per turn.
+    """The status-line line: this session's turns, last turn and average, then
+    the A/B result.
 
     Reads Claude Code's status-line JSON on stdin (session_id, transcript_path).
-    Prints nothing when there is no A/B log. Computes nothing itself.
+    Prints nothing when there is no A/B log.
     """
     if not a.log.exists():
         return ""
@@ -546,12 +568,11 @@ def hud_line(a):
     cost, turns = m.get("cost"), m.get("turns")
     if not isinstance(cost, (int, float)) or not isinstance(turns, int):
         return line  # not computed yet, or not in the log
-    agents = res.get("agents")
-    s = (agents.get("claude") if isinstance(agents, dict) else None) or {}
-    base = (s.get("control") or {}).get("cost_per_turn_median") if s.get("enough") else None
-    if base is None:
-        return f"{plural(turns)} · {line} · this ses: {kfmt(cost)}/turn"
-    return f"{plural(turns)} · {line} · this ses: {kfmt(cost)}/turn, without rem: {kfmt(base)}"
+    last = last_turn(transcript) if transcript else None
+    if last is None:
+        last = m.get("last")
+    shown = f"last: {kfmt(last)} · " if isinstance(last, int) else ""
+    return f"{plural(turns)} · {shown}avg: {kfmt(cost)}/turn · {line}"
 
 
 def main():

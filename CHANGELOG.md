@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.8 — 2026-12-30
+
+- **The status line leads with the current session.** It is now
+  `29 turns · last: 3.1k · avg: 6.2k/turn · brev: −45%?`. Most of the old line
+  was the result of the whole test, the same in every window and nearly still
+  for a week. `last`, the output tokens of the last turn, changes with every
+  turn; it is read live from the last 2 MB of the transcript. `brev` moves to
+  the end, `?` replaces `, not proven yet`, and `without rem` is gone.
+
 ## 0.4.7 — 2026-12-23
 
 - **The status line says "not proven yet", not "no effect".** When the 95%

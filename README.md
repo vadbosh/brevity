@@ -159,29 +159,36 @@ For the Claude Code status line, `brevity-stats --hud-line` prints one line.
 It reads the status-line JSON on stdin:
 
 ```
-29 turns · brev: −12% tokens · this ses: 6.2k/turn, without rem: 5.6k
+29 turns · last: 3.1k · avg: 6.2k/turn · brev: −12%
 ```
 
-- `brev: −12% tokens` — with the reminder, one turn costs 12% fewer tokens
-  than without it, the reminder's own price included. This is the saving.
-  `brev: −52% tokens, not proven yet` is an estimate whose 95%
-  interval includes 0: the difference may be chance. It does not mean that
-  there is no effect. `brev: collecting 7/20` means the data is short: 10
-  sessions are needed in each group.
-- `29 turns` — turns in the current session so far: your prompts with an
-  answer.
-- `this ses: 6.2k/turn` — what one turn of the current session costs.
-- `without rem: 5.6k` — what one turn costs in a typical session without
-  the reminder. It is a reference, not a saving: the two differ mostly by the
-  task. One session cannot show a saving, because the same session without the
-  reminder does not exist.
+The first three parts are about the current session:
 
-The status line runs on every redraw, so `--hud-line` computes nothing
-itself. It reads two caches in `~/.local/state/brevity/`: `stats.json`, the
-full report, and `hud/<session>.json`, the current session's numbers. A stale
-cache is rebuilt in the background: the report after 15 minutes, the session
-after a minute. So a new session shows its numbers from the second redraw, and
-they lag by up to a minute. `brevity-stats --write-cache` rebuilds the report
+- `29 turns` — turns so far: your prompts with an answer.
+- `last: 3.1k` — output tokens of the last turn. It changes with every turn.
+- `avg: 6.2k/turn` — the average cost of a turn, the reminder's price included.
+
+`brev` is the result of the whole test, the same in every session:
+
+- `brev: −12%` — with the reminder, one turn costs 12% fewer tokens than
+  without it, the reminder's own price included. This is the saving.
+- `brev: −45%?` — an estimate whose 95% interval includes 0: the difference may
+  be chance. It does not mean that there is no effect. The `?` goes away by
+  itself when the interval no longer includes 0.
+- `brev: collecting 7/20` — the data is short: 10 sessions are needed in each
+  group.
+
+One session cannot show a saving, because the same session without the
+reminder does not exist.
+
+The status line runs on every redraw, so `--hud-line` never parses a whole
+transcript. It reads the last turn from the end of the transcript, 2 MB at
+most. The rest comes from two caches in `~/.local/state/brevity/`: `stats.json`,
+the full report, and `hud/<session>.json`, the current session's numbers. A
+stale cache is rebuilt in the background: the report after 15 minutes, the
+session after a minute. So a new session shows its numbers from the second
+redraw, and all but `last` lag by up to a minute.
+`brevity-stats --write-cache` rebuilds the report
 now. A failed rebuild shows `brev: stats error`; the error is in `stats.json`.
 The report rebuild also removes session caches not updated for 30 days.
 
